@@ -5,6 +5,10 @@
 # weekly schedule, so a vulnerability in the base image surfaces before a
 # release) and by pypi-publish.yml (the release gate: nothing is published to
 # PyPI or GHCR unless this scan passes).
+#
+# The gate fails on CRITICAL / HIGH findings that have a fixed version. A
+# finding with no fix yet cannot be cleared by a rebuild, so it does not block
+# the release; it still appears in the SARIF report (Security tab).
 name: Docker Scan
 on:
   workflow_call: ~
@@ -27,6 +31,7 @@ jobs:
       - name: "Setup Docker Buildx"
         uses: "docker/setup-buildx-action@v4"
       - name: "Build image for scanning"
+        id: "build"
         uses: "docker/build-push-action@v7"
         with:
           context: "."
@@ -36,16 +41,23 @@ jobs:
           platforms: "linux/amd64"
           tags: "${{ env.IMAGE_NAME }}:scan"
           cache-from: "type=gha,scope=docker-scan"
-          cache-to: "type=gha,mode=max,scope=docker-scan"
-      - name: "Trivy vulnerability scan (table, fail on CRITICAL/HIGH)"
+          # A cache export failure must not fail the release gate.
+          cache-to: "type=gha,mode=max,scope=docker-scan,ignore-error=true"
+          # Always rebuild the runtime stage: a cached `apk upgrade` layer
+          # would keep serving the Alpine packages of the day it was cached,
+          # so a fix released upstream would never reach the scan.
+          no-cache-filters: "runtime"
+      - name: "Trivy vulnerability scan (table, fail on fixable CRITICAL/HIGH)"
         uses: "aquasecurity/trivy-action@v0.36.0"
         with:
           image-ref: "${{ env.IMAGE_NAME }}:scan"
           format: "table"
           exit-code: "1"
           severity: "CRITICAL,HIGH"
+          ignore-unfixed: "true"
       - name: "Trivy vulnerability scan (SARIF for Code Scanning)"
-        if: always()
+        # Reports every finding, unfixed ones included.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         continue-on-error: true
         uses: "aquasecurity/trivy-action@v0.36.0"
         with:
@@ -59,9 +71,9 @@ jobs:
           TRIVY_SKIP_JAVA_DB_UPDATE: "true"
       - name: "Upload Trivy SARIF to GitHub Code Scanning"
         # SARIF upload is a security observability channel, not a gate.
-        # `continue-on-error: true` keeps a transient Code Scanning outage (or
-        # the read-only token of a fork PR) from failing the scan job.
-        if: always()
+        # `continue-on-error: true` keeps a Code Scanning outage or a
+        # permission error from failing the scan job.
+        if: ${{ !cancelled() && hashFiles('trivy-results.sarif') != '' }}
         continue-on-error: true
         uses: "github/codeql-action/upload-sarif@v4"
         with:

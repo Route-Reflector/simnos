@@ -28,7 +28,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable
 
 # ============ Runtime ============
-FROM python:${PYTHON_VER}-alpine
+# Named so CI can rebuild this stage without the layer cache
+# (`no-cache-filters: runtime`), keeping `apk upgrade` current (#399).
+FROM python:${PYTHON_VER}-alpine AS runtime
 
 # Apply security updates to base image packages (e.g. zlib CVEs), and drop
 # pip: the runtime only runs the prebuilt venv, and pip's vendored libraries

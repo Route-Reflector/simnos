@@ -1,23 +1,23 @@
 ---
-# Release pipeline: publishes the package to PyPI and the image to GHCR.
+# Release pipeline: publishes the image to GHCR, then the package to PyPI.
 #
-# Both publish jobs wait for the Docker scan *and* the package build (#399).
-# If either fails, nothing is published anywhere, so the tag can be moved to
-# a fixed commit and the same version released again. Before #399 PyPI and
-# Docker were separate workflows: v3.0.0 reached PyPI while its Docker scan
-# failed, and the re-release had to become v3.0.1 because PyPI never reuses a
-# version.
-#
-# If a publish job fails after the gates passed (e.g. a registry outage), use
-# "Re-run failed jobs" on this run: the job that already published is not run
-# again. See docs/development/github_actions.md.
+# Order of the jobs (#399):
+#   scan + build  ->  docker-publish  ->  publish (PyPI)
+# PyPI goes last because it is the only irreversible step: a version can
+# never be uploaded twice, while a GHCR tag can be pushed again. So if the
+# scan, the build, the version check or the Docker push fails, nothing that
+# blocks reusing the version has been published, and the same version can be
+# released again (see docs/development/github_actions.md). Before #399 PyPI and
+# Docker were separate workflows running side by side: v3.0.0 reached PyPI
+# while its Docker scan failed, and the re-release had to become v3.0.1.
 #
 # The file keeps its historical name because the PyPI trusted publisher is
 # registered against `pypi-publish.yml` + the `release` environment.
 name: Release
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a run that may be half-way through publishing.
+  cancel-in-progress: false
 on:
   release:
     types: [published]
@@ -29,11 +29,12 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
-  # G7 / #222: no duplicate `test` job. main.yml runs lint + pytest (and the
-  # Docker scan) on every tag push (via `push.tags: ["v*"]`), so the
-  # tag-pushed `release: published` trigger here arrives after main.yml has
-  # already verified the commit. The scan is repeated below on purpose: the
-  # vulnerability DB may have changed since, and it is the release gate.
+  # G7 / #222: no duplicate `test` job. Lint and the test suite run in
+  # main.yml on the tag push; GitHub does not make this workflow wait for
+  # that run, so the release procedure does (wait for the tag's main.yml run,
+  # full matrix included, before publishing the GitHub Release). The Docker
+  # scan is repeated here on purpose: the vulnerability DB may have changed
+  # since, and this run is the gate.
   scan:
     permissions:
       contents: read
@@ -50,6 +51,15 @@ jobs:
         with:
           python-version: "3.13"
           activate-environment: "false"
+      - name: "Check that the tag matches the package version"
+        # PyPI takes the version from pyproject.toml, GHCR from the tag, so a
+        # mismatch would publish two different versions.
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match pyproject.toml version ${version} (expected v${version})"
+            exit 1
+          fi
       - name: "Build package"
         run: "uv build"
       - name: "Upload distributions"
@@ -57,25 +67,6 @@ jobs:
         with:
           name: "dist"
           path: "dist/"
-
-  publish:
-    runs-on: "ubuntu-latest"
-    needs:
-      - "scan"
-      - "build"
-    environment:
-      name: "release"
-      url: "https://pypi.org/p/simnos"
-    permissions:
-      id-token: write
-    steps:
-      - name: "Download distributions"
-        uses: "actions/download-artifact@v8"
-        with:
-          name: "dist"
-          path: "dist/"
-      - name: "Publish to PyPI"
-        uses: "pypa/gh-action-pypi-publish@release/v1"
 
   docker-publish:
     runs-on: "ubuntu-latest"
@@ -89,12 +80,29 @@ jobs:
       - name: "Check out repository code"
         uses: "actions/checkout@v7"
         with:
-          # metadata-action@v6 needs full history + tags so semver pattern
-          # extraction works on manual re-runs as well.
+          # Full tag list for the shared-tag decision below.
           fetch-depth: 0
           fetch-tags: true
       - name: "Lowercase image name"
         run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: "Decide which shared tags this release may move"
+        # Re-running an older release (e.g. v3.0.2 after v3.0.3 is out) must
+        # not point `latest` / `3` / `3.0` back at it. Each shared tag moves
+        # only if this is the newest final release in its scope. Pre-releases
+        # never move them (metadata-action skips them as well).
+        id: "shared"
+        run: |
+          current="${GITHUB_REF_NAME}"
+          finals=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+          newest() { printf '%s\n' "${finals}" | grep -E "^$1" | sort -V | tail -n 1; }
+          major="${current%%.*}"
+          minor="${current%.*}"
+          is() { [ "$(newest "$1")" = "${current}" ] && echo true || echo false; }
+          {
+            echo "latest=$(is 'v')"
+            echo "major=$(is "${major}\.")"
+            echo "minor=$(is "${minor//./\\.}\.")"
+          } | tee -a "$GITHUB_OUTPUT"
       - name: "Set up QEMU"
         uses: "docker/setup-qemu-action@v4"
       - name: "Setup Docker Buildx"
@@ -111,11 +119,11 @@ jobs:
         with:
           images: "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
           flavor: |
-            latest=auto
+            latest=${{ steps.shared.outputs.latest == 'true' && 'auto' || 'false' }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.shared.outputs.minor == 'true' }}
+            type=semver,pattern={{major}},enable=${{ steps.shared.outputs.major == 'true' }}
       - name: "Build and push"
         uses: "docker/build-push-action@v7"
         with:
@@ -128,4 +136,31 @@ jobs:
           cache-from: |
             type=gha,scope=docker-scan
             type=gha,scope=docker-publish
-          cache-to: "type=gha,mode=max,scope=docker-publish"
+          cache-to: "type=gha,mode=max,scope=docker-publish,ignore-error=true"
+          # Same as the scan: rebuild the runtime stage so `apk upgrade` is
+          # current for both architectures.
+          no-cache-filters: "runtime"
+
+  publish:
+    runs-on: "ubuntu-latest"
+    needs:
+      - "scan"
+      - "build"
+      - "docker-publish"
+    environment:
+      name: "release"
+      url: "https://pypi.org/p/simnos"
+    permissions:
+      id-token: write
+    steps:
+      - name: "Download distributions"
+        uses: "actions/download-artifact@v8"
+        with:
+          name: "dist"
+          path: "dist/"
+      - name: "Publish to PyPI"
+        uses: "pypa/gh-action-pypi-publish@release/v1"
+        with:
+          # A re-run after a partial upload (e.g. the wheel accepted, the
+          # sdist not) must not fail on the files that are already there.
+          skip-existing: true
