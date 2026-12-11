@@ -3,13 +3,7 @@
 All notable changes to SIMNOS are documented here.
 For full details, see the [GitHub Releases](https://github.com/Route-Reflector/simnos/releases).
 
-## Unreleased
-
-<!-- At release, rename this heading to `## v3.0.0 - YYYY-MM-DD`. -->
-
-> **Pre-release:** `v3.0.0rc2` (2026-09-25; `v3.0.0rc1` the same day) — git tag
-> only, not published to PyPI / Docker. Pin with
-> `simnos @ git+https://github.com/Route-Reflector/simnos@v3.0.0rc2`.
+## v3.0.0 - 2026-12-11
 
 SIMNOS v3 is a clean rewrite of the SSH/Telnet core and the plugin data
 layout. The breaking changes are consolidated in the migration guide below;

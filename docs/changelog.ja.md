@@ -3,13 +3,7 @@
 SIMNOS の主要な変更点をここに記録します。
 詳細は [GitHub Releases](https://github.com/Route-Reflector/simnos/releases) を参照してください。
 
-## Unreleased
-
-<!-- リリース時にこの見出しを `## v3.0.0 - YYYY-MM-DD` に差し替える。 -->
-
-> **プレリリース:** `v3.0.0rc2` (2026-09-25。同日に `v3.0.0rc1`) — git タグのみで
-> PyPI / Docker には公開していない。pin は
-> `simnos @ git+https://github.com/Route-Reflector/simnos@v3.0.0rc2`。
+## v3.0.0 - 2026-12-11
 
 SIMNOS v3 は SSH/Telnet コアとプラグインのデータレイアウトを clean rewrite した
 ものです。破壊的変更は以下の移行ガイドに集約しています。各行は後述の詳細エントリへ
