@@ -77,6 +77,44 @@ jobs:
           fi
       - name: "Build package"
         run: "uv build"
+      - name: "Refuse to upload next to different files already on PyPI"
+        # Runs before anything is published, so a version that already has
+        # different files on PyPI (e.g. one released before, or a re-tag after
+        # part of the upload went through) stops before GHCR is touched too.
+        # At upload time PyPI itself accepts an identical re-upload (HTTP 200)
+        # and rejects a different file of the same name (HTTP 400); this check
+        # only moves that rejection ahead of the Docker push.
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          url = f"https://pypi.org/pypi/simnos/{version}/json"
+          try:
+              with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310
+                  remote = {f["filename"]: f["digests"]["sha256"] for f in json.load(resp)["urls"]}
+          except urllib.error.HTTPError as exc:
+              if exc.code != 404:
+                  raise
+              remote = {}
+          bad = False
+          for path in sorted(pathlib.Path("dist").iterdir()):
+              local = hashlib.sha256(path.read_bytes()).hexdigest()
+              if path.name not in remote:
+                  print(f"new: {path.name}")
+              elif remote[path.name] == local:
+                  print(f"already on PyPI, identical (PyPI accepts the re-upload): {path.name}")
+              else:
+                  print(f"::error::{path.name} is already on PyPI with different content")
+                  bad = True
+          sys.exit(1 if bad else 0)
+          PY
       - name: "Upload distributions"
         uses: "actions/upload-artifact@v7"
         with:
@@ -91,8 +129,8 @@ jobs:
     # One Docker publish at a time across all releases, so the shared-tag
     # decision and the push below cannot interleave with another release.
     # GitHub keeps one pending job per group: a newer one replaces (cancels)
-    # an older pending one. That run has published nothing yet, so it is
-    # recovered with "Re-run failed jobs".
+    # an older pending one. That run has published nothing yet; re-run it
+    # ("Re-run all jobs" if the run ended as cancelled).
     concurrency:
       group: "release-docker-publish"
       cancel-in-progress: false
@@ -112,11 +150,11 @@ jobs:
         # Re-running an older release (e.g. v3.0.2 after v3.0.3 is out) must
         # not point `latest` / `3` / `3.0` back at it. Each shared tag moves
         # only if this is the newest final release in its scope, judged by the
-        # git tags (delete a tag whose release was abandoned).
+        # git tags (same pattern as the tag check in `build`).
         id: "shared"
         run: |
           current="${GITHUB_REF_NAME}"
-          finals=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+          finals=$(git tag --list 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true)
           newest() { printf '%s\n' "${finals}" | grep -E "^$1" | sort -V | tail -n 1; }
           major="${current%%.*}"
           minor="${current%.*}"
@@ -181,45 +219,9 @@ jobs:
         with:
           name: "dist"
           path: "dist/"
-      - name: "Refuse to upload next to different files already on PyPI"
-        # `skip-existing` below lets a re-run finish a partial upload, but it
-        # skips by file name only. Stop if a file of this version is already
-        # on PyPI with different content (e.g. a version released before, or
-        # a re-tag after part of the upload went through).
-        run: |
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          import pathlib
-          import sys
-          import urllib.error
-          import urllib.request
-
-          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
-          url = f"https://pypi.org/pypi/simnos/{version}/json"
-          try:
-              with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310
-                  remote = {f["filename"]: f["digests"]["sha256"] for f in json.load(resp)["urls"]}
-          except urllib.error.HTTPError as exc:
-              if exc.code != 404:
-                  raise
-              remote = {}
-          bad = False
-          for path in sorted(pathlib.Path("dist").iterdir()):
-              local = hashlib.sha256(path.read_bytes()).hexdigest()
-              if path.name not in remote:
-                  print(f"new: {path.name}")
-              elif remote[path.name] == local:
-                  print(f"already on PyPI, identical (skipped): {path.name}")
-              else:
-                  print(f"::error::{path.name} is already on PyPI with different content")
-                  bad = True
-          sys.exit(1 if bad else 0)
-          PY
       - name: "Publish to PyPI"
+        # No `skip-existing`: PyPI already answers an identical re-upload with
+        # success, so a re-run after a partial upload just completes it, while
+        # `skip-existing` would also swallow PyPI's rejection of a file with
+        # the same name and different content.
         uses: "pypa/gh-action-pypi-publish@release/v1"
-        with:
-          # A re-run after a partial upload (e.g. the wheel accepted, the
-          # sdist not) must not fail on the files that are already there.
-          skip-existing: true
