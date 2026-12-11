@@ -5,6 +5,16 @@ For full details, see the [GitHub Releases](https://github.com/Route-Reflector/s
 
 ## Unreleased
 
+**Bug Fixes**
+
+- Stop a v2 maintenance release from moving the Docker `latest` tag back to v2, and from reaching PyPI while its Docker image fails to publish (#400). The release workflow from `main` (#399) is ported to the `2.x` branch: `pypi-publish.yml` (now named **Release**, absorbing the former `docker-publish.yml`) runs its gates first — a Trivy scan of the image (reusable `docker-scan.yml`), the package build with the bundled-moduli check, a tag check (final `vX.Y.Z` matching the package version) and a check against files already on PyPI — then pushes to GHCR, and uploads to PyPI last. The shared Docker tags move only for the newest final release in their scope, so a v2 release moves `2` / `2.Y` but never `latest`. `pip` is removed from the runtime image (its vendored libraries failed the scan, as in v3.0.0), and the image's `apk upgrade` layer is rebuilt instead of reused from the cache. `main.yml` now also runs on pushes to `2.x` and scans the image on every PR / push / tag. The release procedure is documented in the GitHub Actions development page
+
+**Dependencies**
+
+- Update `cryptography` in the lock from 48.0.1 to 51.0.1 (PYSEC-2026-3552 / 3553 / 3554, fixed in 49.0.0 / 50.0.0). It is a runtime dependency (via `paramiko`), and the new release gate's Trivy scan stops on it, so a v2 release needs it
+
+## v2.4.0 - 2026-06-11
+
 **Enhancements**
 
 - Add 4096-bit safe primes (37 entries) to the bundled DH-GEX moduli file at `simnos/plugins/servers/moduli`. The file now contains 1735 entries across three bit sizes (2048-bit × 1177, 3072-bit × 521, 4096-bit × 37). Generated on a Windows host via PowerShell 7 `ForEach-Object -Parallel` to avoid the VM-host runtime that made the 4096-bit batch deferred in v2.3.1 (#193)
