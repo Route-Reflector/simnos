@@ -52,6 +52,11 @@ class AsyncPushTransport(Protocol):
     #: Exceptions that mean "I/O failed / peer gone" for this transport.
     io_errors: tuple[type[BaseException], ...]
 
+    #: The subset of ``io_errors`` raised by a write when the client has closed the
+    #: connection (a normal disconnect, logged at debug, #379). Any other write
+    #: failure is logged as an error.
+    disconnect_errors: tuple[type[BaseException], ...]
+
     #: RFC 854 CR NUL quirk switch (False for SSH, True for Telnet): True makes a
     #: NUL clear the pending CR-LF skip (CR NUL is a complete Telnet sequence).
     nul_resets_skip_lf: bool
@@ -627,7 +632,23 @@ async def _run_challenge(
     entered, skip_lf = await _read_challenge_line(transport, read_byte, skip_lf, echo=pending.echo)
     if entered is None:
         return None, skip_lf  # EOF mid-challenge: send nothing, end the session
-    return await complete(pending, entered), skip_lf
+    return await _call_handler(transport, complete(pending, entered)), skip_lf
+
+
+async def _call_handler(transport: AsyncPushTransport, call: "Awaitable[DispatchResult]") -> "DispatchResult":
+    """Await a dispatch / challenge-complete call, keeping its errors out of the
+    write-failure handler (#379).
+
+    The main loop's ``except transport.io_errors`` is for client I/O: it logs a
+    disconnect at debug. An I/O error raised by the command handler itself (say a
+    plugin's ``ConnectionError``) is a server-side failure, so it is re-raised as a
+    ``RuntimeError`` and reaches the server's "session crashed" handler, which
+    logs it with its traceback like any other handler exception.
+    """
+    try:
+        return await call
+    except transport.io_errors as e:
+        raise RuntimeError(f"command handler failed: {e!r}") from e
 
 
 async def run_async_push_session(
@@ -747,7 +768,7 @@ async def run_async_push_session(
                 # errors="replace" keeps malformed UTF-8 from crashing the
                 # session (gemini#2).
                 line = editor.take_line().decode("utf-8", errors="replace")
-                result = await dispatch(line)
+                result = await _call_handler(transport, dispatch(line))
                 # Interactive challenge (#338 / §4): a `challenge:` command holds
                 # its transition and returns a `PendingChallenge`. Run the sub-prompt
                 # (prompt + answer read from the SAME `read_byte`) then render
@@ -807,11 +828,11 @@ async def run_async_push_session(
                     await transport.drain()
         except transport.io_errors as e:
             # A client that closes right after its last line (netmiko's cleanup
-            # sends `exit` then disconnects) makes the echo / response write fail
-            # with BrokenPipe / ConnectionReset. That is a normal disconnect, not a
-            # server fault, so it logs at debug like the read side (#379). Any other
-            # I/O failure stays an error.
-            if isinstance(e, ConnectionError):
+            # sends `exit` then disconnects) makes the echo / response write fail.
+            # That is a normal disconnect, not a server fault, so it logs at debug
+            # like the read side (#379). Any other I/O failure stays an error.
+            # Handler errors never get here (`_call_handler`).
+            if isinstance(e, transport.disconnect_errors):
                 log.debug("async_session [%s] client disconnected during write: %s", transport.name, e)
             else:
                 log.error("async_session [%s] client write error: %s", transport.name, e)

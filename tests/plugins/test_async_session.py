@@ -10,12 +10,14 @@ malformed UTF-8 / login skip_lf).
 
 import asyncio
 
+import asyncssh
 import pytest
 
 from simnos.core.resolved_command import ResolvedChallenge, ResolvedOutput, Transition
 from simnos.plugins.servers.async_session import (
     _CSI_ACTIONS,
     _LINE_MAX,
+    _call_handler,
     _consume_escape,
     _consume_terminator,
     _read_challenge_line,
@@ -23,6 +25,7 @@ from simnos.plugins.servers.async_session import (
     async_interactive_login,
     run_async_push_session,
 )
+from simnos.plugins.servers.ssh_server_asyncssh import AsyncSSHProcessTransport
 from simnos.plugins.shell.cmd_shell import DispatchResult, PendingChallenge
 
 
@@ -61,6 +64,7 @@ class _FakeTransport:
     """
 
     io_errors: tuple[type[BaseException], ...] = (OSError,)  # match invariant AsyncPushTransport.io_errors (ty 0.0.55)
+    disconnect_errors: tuple[type[BaseException], ...] = (ConnectionError,)
     nul_resets_skip_lf = False
     name = "ssh"
 
@@ -315,35 +319,81 @@ def test_write_failure_ends_session():
 
 
 class _RaisingTransport(_FakeTransport):
-    """Raises a given exception on the response write (the echo writes succeed)."""
+    """Raises *exc* on the response write (``where="send"``) or on the drain right
+    after it (``where="drain"``); the echo writes before it succeed."""
 
-    def __init__(self, chunks: list[bytes], exc: OSError) -> None:
+    def __init__(self, chunks: list[bytes], exc: BaseException, where: str) -> None:
         super().__init__(chunks)
         self._exc = exc
+        self._where = where
 
     def send(self, data: bytes) -> None:
-        if b"out:" in data:
+        if self._where == "send" and b"out:" in data:
             raise self._exc
         super().send(data)
 
+    async def drain(self) -> None:
+        await super().drain()
+        if self._where == "drain" and b"out:" in self.out:
+            raise self._exc
+
+
+class _SshLikeTransport(_RaisingTransport):
+    """Uses the SSH transport's real error tuples, so asyncssh's ConnectionLost
+    (an asyncssh.Error, not a ConnectionError) is classified as in production."""
+
+    io_errors = AsyncSSHProcessTransport.io_errors
+    disconnect_errors = AsyncSSHProcessTransport.disconnect_errors
+
 
 @pytest.mark.parametrize(
-    ("exc", "level"),
+    ("transport_cls", "exc", "where", "level"),
     [
         # A client that closed its end: a normal disconnect, logged like the read side (#379).
-        (BrokenPipeError("Channel not open for sending"), "DEBUG"),
-        (ConnectionResetError("reset by peer"), "DEBUG"),
+        (_RaisingTransport, BrokenPipeError("Channel not open for sending"), "send", "DEBUG"),
+        (_RaisingTransport, ConnectionResetError("reset by peer"), "drain", "DEBUG"),  # Telnet's drain
+        (_SshLikeTransport, asyncssh.ConnectionLost("Connection lost"), "drain", "DEBUG"),  # SSH's drain
         # Any other I/O failure is still a server-side error worth surfacing.
-        (OSError("disk on fire"), "ERROR"),
+        (_RaisingTransport, OSError("disk on fire"), "send", "ERROR"),
+        (_SshLikeTransport, asyncssh.ProtocolError("bad packet"), "drain", "ERROR"),
     ],
 )
-def test_write_failure_log_level(caplog, exc, level):
+def test_write_failure_log_level(caplog, transport_cls, exc, where, level):
     """A disconnect during a write logs at debug; other write failures stay errors (#379)."""
     caplog.set_level("DEBUG", logger="simnos.plugins.servers.async_session")
-    _drive(_RaisingTransport([b"show vlan\r"], exc), _FakeShell())
+    _drive(transport_cls([b"show vlan\r"], exc, where), _FakeShell())
     records = [r for r in caplog.records if r.name == "simnos.plugins.servers.async_session"]
     assert [r.levelname for r in records] == [level]
     assert str(exc) in records[0].getMessage()
+
+
+def test_handler_io_error_is_not_logged_as_a_disconnect(caplog):
+    """A ConnectionError raised by the command handler itself is a server-side
+    failure: it leaves the driver as a RuntimeError (the server logs it as a
+    session crash with its traceback) instead of a debug "disconnected" (#379)."""
+    caplog.set_level("DEBUG", logger="simnos.plugins.servers.async_session")
+
+    async def _dispatch(line: str) -> DispatchResult:
+        raise ConnectionRefusedError("backend down")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        asyncio.run(run_async_push_session(_FakeTransport([b"show vlan\r"]), _FakeShell(), _dispatch))
+    assert isinstance(excinfo.value.__cause__, ConnectionRefusedError)
+    assert not [r for r in caplog.records if r.name == "simnos.plugins.servers.async_session"]
+
+
+def test_challenge_complete_io_error_is_not_logged_as_a_disconnect():
+    """The challenge `complete` call goes through the same handler guard (#379)."""
+
+    async def _complete(pending: object, entered: str) -> DispatchResult:
+        raise ConnectionRefusedError("backend down")
+
+    async def _main() -> None:
+        await _call_handler(_FakeTransport([]), _complete(None, ""))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        asyncio.run(_main())
+    assert isinstance(excinfo.value.__cause__, ConnectionRefusedError)
 
 
 # ---------------------------------------------------------------- line buffer bound + echo backpressure (#347)

@@ -7,7 +7,7 @@ SIMNOS の主要な変更点をここに記録します。
 
 **バグ修正**
 
-- クライアントの正常な切断をエラーとして記録しないようにした (#379)。最後の行を送った直後に接続を閉じるクライアント (netmiko の終了処理は `exit` を送ってすぐ切断する) では、サーバのエコーや応答の書き込みが失敗し、SSH でも Telnet でも毎回 `ERROR ... client write error` が出ていた。書き込み中の切断 (`BrokenPipeError` / `ConnectionResetError`) は、読み込み側で切断に気づいた場合と同じく DEBUG で記録する。それ以外の書き込みの失敗は引き続きエラーとして記録する。SSH では閉じた接続への書き込みも早めに止めるので、asyncio の `socket.send() raised exception.` という警告も出なくなる
+- クライアントの正常な切断をエラーとして記録しないようにした (#379)。netmiko は終了処理で `exit` を送った直後に接続を閉じるため、サーバのエコーや応答の書き込みが失敗し、SSH でも Telnet でもほぼ毎回 `ERROR ... client write error` が出ていた。クライアントの切断による書き込みの失敗 (`BrokenPipeError` / `ConnectionResetError` などの `ConnectionError`、SSH では asyncssh の `ConnectionLost` も) は、読み込み側で切断に気づいた場合と同じく DEBUG で記録する。それ以外の書き込みの失敗は引き続きエラーとして記録し、コマンドの処理側が出した I/O エラーはクライアントの書き込みエラーではなくセッションのクラッシュとして記録する。SSH では接続が閉じ始めた時点で書き込みを止めるので、この切断で asyncio の `socket.send() raised exception.` という警告も出なくなる
 
 **ツール**
 
