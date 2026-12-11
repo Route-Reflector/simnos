@@ -3,6 +3,12 @@
 SIMNOS の主要な変更点をここに記録します。
 詳細は [GitHub Releases](https://github.com/Route-Reflector/simnos/releases) を参照してください。
 
+## v3.0.1 - 2026-12-11
+
+**バグ修正**
+
+- 実行用の Docker イメージから `pip` を削除。`v3.0.0` の Docker Publish は、ベースイメージの `pip` が同梱するライブラリ (`msgpack` / `urllib3` / `setuptools`) で Trivy スキャンに失敗し、`3.0.0` のイメージは公開されていない。実行時は構築済みの venv を動かすだけで `pip` は使わない。Python パッケージの中身は `3.0.0` と同じ
+
 ## v3.0.0 - 2026-12-11
 
 SIMNOS v3 は SSH/Telnet コアとプラグインのデータレイアウトを clean rewrite した
