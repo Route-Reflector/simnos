@@ -395,6 +395,27 @@ class _LineEditor:
         return line
 
 
+class _HandlerError(RuntimeError):
+    """A command handler (dispatch / challenge complete / Tab completion) raised an
+    I/O error. Not a client write failure, so it bypasses the write handler (#379)."""
+
+
+@contextlib.contextmanager
+def _handler_errors(transport: AsyncPushTransport) -> Iterator[None]:
+    """Keep a command handler's I/O errors out of the write-failure handler (#379).
+
+    The main loop's ``except transport.io_errors`` is for client I/O: a closed
+    connection logs at debug. An I/O error raised by the handler itself (say a
+    plugin's ``ConnectionError``) is a server-side failure, so it is re-raised as
+    ``_HandlerError`` and reaches the server's "session crashed" handler, which logs
+    it with its traceback like any other handler exception.
+    """
+    try:
+        yield
+    except transport.io_errors as e:
+        raise _HandlerError(f"command handler failed: {e!r}") from e
+
+
 def _complete(editor: _LineEditor, shell: "PushShell", transport: AsyncPushTransport) -> None:
     """Tab completion over the current-mode command names (#303 P3-1 / P3-2).
 
@@ -637,27 +658,6 @@ async def _run_challenge(
     with _handler_errors(transport):
         result = await complete(pending, entered)
     return result, skip_lf
-
-
-class _HandlerError(RuntimeError):
-    """A command handler (dispatch / challenge complete / Tab completion) raised an
-    I/O error. Not a client write failure, so it bypasses the write handler (#379)."""
-
-
-@contextlib.contextmanager
-def _handler_errors(transport: AsyncPushTransport) -> Iterator[None]:
-    """Keep a command handler's I/O errors out of the write-failure handler (#379).
-
-    The main loop's ``except transport.io_errors`` is for client I/O: a closed
-    connection logs at debug. An I/O error raised by the handler itself (say a
-    plugin's ``ConnectionError``) is a server-side failure, so it is re-raised as
-    ``_HandlerError`` and reaches the server's "session crashed" handler, which logs
-    it with its traceback like any other handler exception.
-    """
-    try:
-        yield
-    except transport.io_errors as e:
-        raise _HandlerError(f"command handler failed: {e!r}") from e
 
 
 async def run_async_push_session(

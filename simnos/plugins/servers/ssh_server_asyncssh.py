@@ -105,10 +105,12 @@ class AsyncSSHProcessTransport:
         sessions 1.5x-2.3x slower), so it is not used.
         """
         conn = getattr(self._process.channel, "_conn", _MISSING)
+        if conn is _MISSING:
+            return False
         if conn is None:
             return True
         tcp = getattr(conn, "_transport", _MISSING)
-        if conn is _MISSING or tcp is _MISSING:
+        if tcp is _MISSING:
             return False
         return tcp is None or cast("asyncio.BaseTransport", tcp).is_closing()
 

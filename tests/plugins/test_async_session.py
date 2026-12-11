@@ -319,6 +319,7 @@ def test_write_failure_ends_session():
     assert out.startswith(b"Custom SSH Shell\r\ndevice>show vlan")
 
 
+# ---------------------------------------------------------------- write-failure logging (#379)
 class _RaisingTransport(_FakeTransport):
     """Raises *exc* on the response write (``where="send"``) or on the drain right
     after it (``where="drain"``); the echo writes before it succeed."""
@@ -388,6 +389,8 @@ def _assert_handler_error(caplog, run) -> None:
 
 
 def test_dispatch_io_error_is_a_handler_error(caplog):
+    """A dispatch handler's I/O error is a handler error, not a closed connection."""
+
     async def _dispatch(line: str) -> DispatchResult:
         raise ConnectionRefusedError("backend down")
 
@@ -397,24 +400,9 @@ def test_dispatch_io_error_is_a_handler_error(caplog):
     )
 
 
-def test_challenge_complete_io_error_is_a_handler_error(caplog):
-    """Driven through `_run_challenge`, so it pins the wiring, not just the guard."""
-    shell = _ChallengeShell()
-
-    async def _dispatch(line: str) -> DispatchResult:
-        return shell.dispatch(line)
-
-    async def _complete(pending: PendingChallenge, entered: str) -> DispatchResult:
-        raise ConnectionRefusedError("backend down")
-
-    transport = _FakeTransport([b"enable\r", _SEKRET + b"\r"])
-    _assert_handler_error(
-        caplog,
-        lambda: asyncio.run(run_async_push_session(transport, shell, _dispatch, complete=_complete)),
-    )
-
-
 def test_tab_completion_io_error_is_a_handler_error(caplog):
+    """Tab completion (`shell.completion_candidates`) goes through the same guard."""
+
     class _BrokenCompletionShell(_FakeShell):
         def completion_candidates(self, prefix: str) -> list[str]:
             raise ConnectionRefusedError("backend down")
@@ -1100,3 +1088,21 @@ def test_challenge_no_complete_callable_closes():
     asyncio.run(run_async_push_session(transport, _ChallengeShell(), _dispatch))  # complete=None
     out = bytes(transport.out)
     assert out == b"Custom SSH Shell\r\ndevice>enable"  # fired, no complete -> returned before the prompt
+
+
+def test_challenge_complete_io_error_is_a_handler_error(caplog):
+    """A challenge `complete` handler's I/O error is a handler error (#379). Driven
+    through `_run_challenge`, so it pins the wiring, not just the guard."""
+    shell = _ChallengeShell()
+
+    async def _dispatch(line: str) -> DispatchResult:
+        return shell.dispatch(line)
+
+    async def _complete(pending: PendingChallenge, entered: str) -> DispatchResult:
+        raise ConnectionRefusedError("backend down")
+
+    transport = _FakeTransport([b"enable\r", _SEKRET + b"\r"])
+    _assert_handler_error(
+        caplog,
+        lambda: asyncio.run(run_async_push_session(transport, shell, _dispatch, complete=_complete)),
+    )

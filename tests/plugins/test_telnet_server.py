@@ -315,6 +315,34 @@ def test_telnet_stop_drains_active_session():
             net.stop()
 
 
+def test_telnet_client_hang_up_after_exit_logs_no_error(caplog):
+    """A Telnet client closing right after `exit` (netmiko's cleanup) is a normal
+    disconnect: the server's failed echo / response write logs no ERROR (#379)."""
+    caplog.set_level("WARNING")
+
+    async def _hang_up(port: int) -> None:
+        _reader, writer = await open_and_login(port)
+        writer.write(b"exit\r")
+        writer.close()  # at once, without reading the reply
+
+    net = SimNOS(inventory=build_inventory("cisco_ios", server=_TELNET_SERVER))
+    net.start()
+    try:
+        port = net.hosts["device"].port
+        server = net.hosts["device"].server
+        assert server is not None
+        for _ in range(3):
+            asyncio.run(_hang_up(port))
+            # Wait for the server to finish the session, so `stop()` does not close it.
+            deadline = time.monotonic() + 10
+            while server._sessions and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert not server._sessions
+    finally:
+        net.stop()
+    assert [r for r in caplog.records if r.name.startswith("simnos.plugins.servers") and r.levelname == "ERROR"] == []
+
+
 @pytest.mark.timeout(120)
 def test_netmiko_telnet_cisco_ios_compat():
     """Stage 3 compat(telnet 経路) gate: a real netmiko ``cisco_ios_telnet`` client
