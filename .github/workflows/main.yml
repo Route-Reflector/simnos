@@ -29,7 +29,7 @@ jobs:
     runs-on: "ubuntu-latest"
     steps:
       - name: "Check out repository code"
-        uses: "actions/checkout@v6"
+        uses: "actions/checkout@v7"
       - name: "Set up uv environment"
         uses: "./.github/actions/setup-uv-env"
         with:
@@ -61,7 +61,7 @@ jobs:
     runs-on: "ubuntu-latest"
     steps:
       - name: "Check out repository code"
-        uses: "actions/checkout@v6"
+        uses: "actions/checkout@v7"
       - name: "Set up uv environment"
         uses: "./.github/actions/setup-uv-env"
         with:
@@ -89,7 +89,7 @@ jobs:
     runs-on: "${{ matrix.os }}"
     steps:
       - name: "Check out repository code"
-        uses: "actions/checkout@v6"
+        uses: "actions/checkout@v7"
       - name: "Set up uv environment"
         uses: "./.github/actions/setup-uv-env"
         with:
@@ -109,7 +109,7 @@ jobs:
       PYTHON_VER: ${{ matrix.python-version }}
     steps:
       - name: "Check out repository code"
-        uses: "actions/checkout@v6"
+        uses: "actions/checkout@v7"
       - name: "Set up uv environment"
         uses: "./.github/actions/setup-uv-env"
         with:
