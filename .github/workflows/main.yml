@@ -8,15 +8,14 @@ on:
     branches:
       - main
       - dev
-      # v3.0 long-lived integration branch (epic #263): main = v2.x
-      # maintenance only, all v3 development PRs target v3.
-      - v3
     tags:
       - "v*"
   pull_request: ~
   # Weekly nightly to catch Win/macOS regressions before a tag is cut.
   # Issue #189 (moduli) was an example of a Win/macOS-only failure that
-  # surfaced only at release time without scheduled coverage.
+  # surfaced only at release time without scheduled coverage. The weekly run
+  # also re-scans the Docker image, since base-image vulnerabilities appear
+  # without any change on our side (#399).
   schedule:
     - cron: "0 0 * * 1"  # every Monday 00:00 UTC
   workflow_dispatch: ~
@@ -134,3 +133,12 @@ jobs:
             PYTHON_VER=${{ env.PYTHON_VER }}
     needs:
       - "pytest"
+  # #399: scan the runtime image with Trivy on every PR / push / tag and on the
+  # weekly schedule, with the same reusable workflow the release gate uses, so
+  # a finding that would stop the release gate shows up here first. Not a
+  # required check: base-image findings are unrelated to most PRs.
+  docker-scan:
+    permissions:
+      contents: read
+      security-events: write
+    uses: "./.github/workflows/docker-scan.yml"
