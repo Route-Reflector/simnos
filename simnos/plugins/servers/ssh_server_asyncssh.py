@@ -74,6 +74,14 @@ class AsyncSSHProcessTransport:
 
     async def drain(self) -> None:
         await self._process.stdout.drain()
+        # asyncssh's drain returns without yielding while its buffer has room, so
+        # the driver could echo a whole recv chunk without the event loop ever
+        # running. When the client has already closed, asyncio drops those writes
+        # and logs "socket.send() raised exception." after 5 of them, because
+        # asyncssh only marks the channel closed in `connection_lost`, which runs
+        # on the loop. Yielding once lets it run, so the next write raises
+        # BrokenPipeError and the session ends (#379). The bytes sent are unchanged.
+        await asyncio.sleep(0)
 
     def page_rows(self) -> int | None:
         """Pty height for paging, or None when the client requested no pty (#307).

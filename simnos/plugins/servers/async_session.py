@@ -691,8 +691,8 @@ async def run_async_push_session(
     # never lost nor double-processed (the for-range loop this replaced could not
     # share its un-consumed chunk tail with `_emit_paged`). A recv-side disconnect
     # is caught here and surfaced as a clean read-closed (None); a write-side
-    # io_errors still raises out of the per-byte `try` below ("client write
-    # error") — the two-layer recv/write split the old two handlers kept.
+    # io_errors still raises out of the per-byte `try` below (its write-side
+    # handler) — the two-layer recv/write split the old two handlers kept.
     buf = b""
     buf_pos = 0
 
@@ -806,7 +806,15 @@ async def run_async_push_session(
                 if editor.insert(byte):
                     await transport.drain()
         except transport.io_errors as e:
-            log.error("async_session [%s] client write error: %s", transport.name, e)
+            # A client that closes right after its last line (netmiko's cleanup
+            # sends `exit` then disconnects) makes the echo / response write fail
+            # with BrokenPipe / ConnectionReset. That is a normal disconnect, not a
+            # server fault, so it logs at debug like the read side (#379). Any other
+            # I/O failure stays an error.
+            if isinstance(e, ConnectionError):
+                log.debug("async_session [%s] client disconnected during write: %s", transport.name, e)
+            else:
+                log.error("async_session [%s] client write error: %s", transport.name, e)
             return
 
 

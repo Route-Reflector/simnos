@@ -314,6 +314,38 @@ def test_write_failure_ends_session():
     assert out.startswith(b"Custom SSH Shell\r\ndevice>show vlan")
 
 
+class _RaisingTransport(_FakeTransport):
+    """Raises a given exception on the response write (the echo writes succeed)."""
+
+    def __init__(self, chunks: list[bytes], exc: OSError) -> None:
+        super().__init__(chunks)
+        self._exc = exc
+
+    def send(self, data: bytes) -> None:
+        if b"out:" in data:
+            raise self._exc
+        super().send(data)
+
+
+@pytest.mark.parametrize(
+    ("exc", "level"),
+    [
+        # A client that closed its end: a normal disconnect, logged like the read side (#379).
+        (BrokenPipeError("Channel not open for sending"), "DEBUG"),
+        (ConnectionResetError("reset by peer"), "DEBUG"),
+        # Any other I/O failure is still a server-side error worth surfacing.
+        (OSError("disk on fire"), "ERROR"),
+    ],
+)
+def test_write_failure_log_level(caplog, exc, level):
+    """A disconnect during a write logs at debug; other write failures stay errors (#379)."""
+    caplog.set_level("DEBUG", logger="simnos.plugins.servers.async_session")
+    _drive(_RaisingTransport([b"show vlan\r"], exc), _FakeShell())
+    records = [r for r in caplog.records if r.name == "simnos.plugins.servers.async_session"]
+    assert [r.levelname for r in records] == [level]
+    assert str(exc) in records[0].getMessage()
+
+
 # ---------------------------------------------------------------- line buffer bound + echo backpressure (#347)
 def test_line_cap_truncates_input_and_echo():
     """A CR-less byte flood stops accumulating AND echoing at `_LINE_MAX`; the

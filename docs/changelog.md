@@ -5,6 +5,10 @@ For full details, see the [GitHub Releases](https://github.com/Route-Reflector/s
 
 ## Unreleased
 
+**Bug Fixes**
+
+- Stop logging a normal client disconnect as an error (#379). A client that closes right after its last line (netmiko's cleanup sends `exit` and disconnects) made the server's echo / response write fail, which was logged as `ERROR ... client write error` on every SSH and Telnet session. A disconnect during a write (`BrokenPipeError` / `ConnectionResetError`) is now logged at DEBUG, like a disconnect seen on the read side; other write failures are still logged as errors. On SSH, the server also stops writing to the closed connection sooner, so asyncio's `socket.send() raised exception.` warning no longer appears
+
 **Tooling**
 
 - Scan the runtime Docker image with Trivy in CI (#399). A reusable `docker-scan.yml` now runs on every pull request, push and tag and on the weekly schedule, not only at release time. The release workflow (`pypi-publish.yml`, now named **Release**, which also absorbs the former `docker-publish.yml`) runs its gates first — the Docker scan, the package build, a tag check (final `vX.Y.Z` releases only, matching the package version) and a check against files already on PyPI — then pushes to GHCR, and uploads to PyPI last. A failed scan therefore no longer reaches PyPI first and forces a version bump as it did for v3.0.0 → v3.0.1. Docker publishes run one at a time across releases, and the shared Docker tags move only for the newest final release in their scope, so re-running an older release does not move them back. The image's `apk upgrade` layer is rebuilt instead of reused from the cache. The scan fails only on CRITICAL / HIGH vulnerabilities that have a fixed version and on CRITICAL / HIGH secrets. The release procedure, including how to recover from a failed release, is documented in the GitHub Actions development page

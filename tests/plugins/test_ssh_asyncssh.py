@@ -21,6 +21,7 @@ import os
 import socket
 import threading
 import time
+from typing import cast
 
 import asyncssh
 import paramiko
@@ -30,6 +31,7 @@ from simnos import SimNOS
 from simnos.core.pydantic_models import EPHEMERAL_PORT
 from simnos.core.shared_loop import LoopState, SharedLoop
 from simnos.plugins.servers.async_server_base import AsyncServerBase
+from simnos.plugins.servers.ssh_server_asyncssh import AsyncSSHProcessTransport
 from simnos.plugins.shell.cmd_shell import CMDShell
 from tests.plugins.telnet_test_helpers import telnet_login_run
 from tests.utils import TEST_PASSWORD, TEST_USERNAME
@@ -449,3 +451,61 @@ def test_mixed_ssh_async_and_telnet():
     while threading.active_count() > baseline and time.monotonic() < deadline:
         time.sleep(0.05)
     assert threading.active_count() <= baseline
+
+
+def test_drain_yields_to_the_event_loop():
+    """`drain` runs the loop once even when asyncssh's own drain does not (#379).
+
+    Without the yield, a recv chunk is echoed byte by byte without the loop ever
+    running, so asyncssh never sees `connection_lost` and keeps writing to a dead
+    socket (asyncio's "socket.send() raised exception." warning).
+    """
+
+    class _Stdout:
+        async def drain(self) -> None:
+            return None  # buffer has room: returns without yielding, like asyncssh
+
+    class _Process:
+        stdout = _Stdout()
+
+    async def _main() -> list[bool]:
+        ran: list[bool] = []
+        asyncio.get_running_loop().call_soon(ran.append, True)
+        await AsyncSSHProcessTransport(cast("asyncssh.SSHServerProcess", _Process())).drain()
+        return list(ran)  # snapshot: asyncio.run's shutdown would run the callback later
+
+    assert asyncio.run(_main()) == [True]
+
+
+def _send_and_hang_up(port: int, data: bytes) -> None:
+    """Send *data* on a shell channel and close at once without reading, like
+    netmiko's cleanup (`exit` then disconnect)."""
+    sock = socket.create_connection((_HOST, port), timeout=10)
+    transport = paramiko.Transport(sock)
+    try:
+        transport.start_client(timeout=10)
+        transport.auth_password(TEST_USERNAME, TEST_PASSWORD)
+        channel = transport.open_session(timeout=10)
+        channel.get_pty()
+        channel.invoke_shell()
+        channel.sendall(data)
+    finally:
+        transport.close()
+
+
+def test_client_hang_up_after_exit_logs_no_error(caplog):
+    """A client closing right after `exit` is a normal disconnect: no ERROR from
+    the session driver and no asyncio write warning (#379)."""
+    caplog.set_level("WARNING")
+    with _running(_multi_host_inventory(1)) as net:
+        port = _host_ports(net, 1)[0]
+        for _ in range(5):
+            _send_and_hang_up(port, b"show running-config\rexit\r")
+        time.sleep(1)  # let the server-side sessions notice the hang-up
+    noisy = [
+        r
+        for r in caplog.records
+        if (r.name.startswith("simnos.plugins.servers") and r.levelname == "ERROR")
+        or (r.name == "asyncio" and "socket.send() raised exception" in r.getMessage())
+    ]
+    assert noisy == []
