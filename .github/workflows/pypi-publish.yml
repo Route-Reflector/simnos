@@ -11,6 +11,9 @@
 # Docker were separate workflows running side by side: v3.0.0 reached PyPI
 # while its Docker scan failed, and the re-release had to become v3.0.1.
 #
+# Final releases only (`vX.Y.Z`). Release candidates are shipped as git tags
+# without a GitHub Release, as v3.0.0rc1 / rc2 were.
+#
 # The file keeps its historical name because the PyPI trusted publisher is
 # registered against `pypi-publish.yml` + the `release` environment.
 name: Release
@@ -51,13 +54,25 @@ jobs:
         with:
           python-version: "3.13"
           activate-environment: "false"
-      - name: "Check that the tag matches the package version"
-        # PyPI takes the version from pyproject.toml, GHCR from the tag, so a
-        # mismatch would publish two different versions.
+      - name: "Check the tag: a final vX.Y.Z matching the package version"
+        # PyPI takes the version from pyproject.toml (PEP 440), GHCR from the
+        # tag (SemVer). Only a plain X.Y.Z means the same thing to both, so
+        # anything else (an rc, a `-1` suffix, a GitHub pre-release) stops here
+        # before it can publish two different versions.
+        env:
+          PRERELEASE: "${{ github.event.release.prerelease }}"
         run: |
           version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          if ! printf '%s' "${GITHUB_REF_NAME}" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "::error::tag ${GITHUB_REF_NAME} is not a final vX.Y.Z; release candidates are shipped as git tags only"
+            exit 1
+          fi
           if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
             echo "::error::tag ${GITHUB_REF_NAME} does not match pyproject.toml version ${version} (expected v${version})"
+            exit 1
+          fi
+          if [ "${PRERELEASE}" = "true" ]; then
+            echo "::error::the GitHub Release is marked as a pre-release; this workflow publishes final releases only"
             exit 1
           fi
       - name: "Build package"
@@ -73,6 +88,14 @@ jobs:
     needs:
       - "scan"
       - "build"
+    # One Docker publish at a time across all releases, so the shared-tag
+    # decision and the push below cannot interleave with another release.
+    # GitHub keeps one pending job per group: a newer one replaces (cancels)
+    # an older pending one. That run has published nothing yet, so it is
+    # recovered with "Re-run failed jobs".
+    concurrency:
+      group: "release-docker-publish"
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -88,8 +111,8 @@ jobs:
       - name: "Decide which shared tags this release may move"
         # Re-running an older release (e.g. v3.0.2 after v3.0.3 is out) must
         # not point `latest` / `3` / `3.0` back at it. Each shared tag moves
-        # only if this is the newest final release in its scope. Pre-releases
-        # never move them (metadata-action skips them as well).
+        # only if this is the newest final release in its scope, judged by the
+        # git tags (delete a tag whose release was abandoned).
         id: "shared"
         run: |
           current="${GITHUB_REF_NAME}"
@@ -158,6 +181,42 @@ jobs:
         with:
           name: "dist"
           path: "dist/"
+      - name: "Refuse to upload next to different files already on PyPI"
+        # `skip-existing` below lets a re-run finish a partial upload, but it
+        # skips by file name only. Stop if a file of this version is already
+        # on PyPI with different content (e.g. a version released before, or
+        # a re-tag after part of the upload went through).
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          url = f"https://pypi.org/pypi/simnos/{version}/json"
+          try:
+              with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310
+                  remote = {f["filename"]: f["digests"]["sha256"] for f in json.load(resp)["urls"]}
+          except urllib.error.HTTPError as exc:
+              if exc.code != 404:
+                  raise
+              remote = {}
+          bad = False
+          for path in sorted(pathlib.Path("dist").iterdir()):
+              local = hashlib.sha256(path.read_bytes()).hexdigest()
+              if path.name not in remote:
+                  print(f"new: {path.name}")
+              elif remote[path.name] == local:
+                  print(f"already on PyPI, identical (skipped): {path.name}")
+              else:
+                  print(f"::error::{path.name} is already on PyPI with different content")
+                  bad = True
+          sys.exit(1 if bad else 0)
+          PY
       - name: "Publish to PyPI"
         uses: "pypa/gh-action-pypi-publish@release/v1"
         with:

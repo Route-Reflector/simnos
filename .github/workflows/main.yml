@@ -135,7 +135,8 @@ jobs:
       - "pytest"
   # #399: scan the runtime image with Trivy on every PR / push / tag and on the
   # weekly schedule, with the same reusable workflow the release gate uses, so
-  # a CRITICAL/HIGH finding shows up here instead of failing a release.
+  # a finding that would stop the release gate shows up here first. Not a
+  # required check: base-image findings are unrelated to most PRs.
   docker-scan:
     permissions:
       contents: read

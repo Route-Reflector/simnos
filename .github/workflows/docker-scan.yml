@@ -6,9 +6,11 @@
 # release) and by pypi-publish.yml (the release gate: nothing is published to
 # PyPI or GHCR unless this scan passes).
 #
-# The gate fails on CRITICAL / HIGH findings that have a fixed version. A
-# finding with no fix yet cannot be cleared by a rebuild, so it does not block
-# the release; it still appears in the SARIF report (Security tab).
+# The gate fails on CRITICAL / HIGH vulnerabilities that have a fixed version
+# and on secrets found in the image (Trivy's default scanners). A
+# vulnerability with no fix yet cannot be cleared by a rebuild, so it does not
+# block the release; it still appears in the SARIF report (Security tab).
+# Only linux/amd64 is scanned; the release rebuilds both architectures.
 name: Docker Scan
 on:
   workflow_call: ~
@@ -47,7 +49,7 @@ jobs:
           # would keep serving the Alpine packages of the day it was cached,
           # so a fix released upstream would never reach the scan.
           no-cache-filters: "runtime"
-      - name: "Trivy vulnerability scan (table, fail on fixable CRITICAL/HIGH)"
+      - name: "Trivy scan (table, fail on fixable CRITICAL/HIGH vulnerabilities and on secrets)"
         uses: "aquasecurity/trivy-action@v0.36.0"
         with:
           image-ref: "${{ env.IMAGE_NAME }}:scan"
