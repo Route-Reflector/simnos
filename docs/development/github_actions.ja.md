@@ -6,7 +6,7 @@
 
 - `main.yml`: コードの正確性を確認します。PR と push のたびに、コードスタイルのチェック、Linux でのテスト、Docker イメージのビルドと Trivy によるスキャン (`docker-scan`) を行います。タグの push、週 1 回の定期実行 (月曜 00:00 UTC)、手動実行 (`gh workflow run main.yml --ref <branch>`) では、macOS と Windows のフルマトリクスも実行します。
 - `docker-scan.yml`: 実行用の Docker イメージをビルドし、Trivy で修正版のある CRITICAL / HIGH の脆弱性か、イメージ内の CRITICAL / HIGH の秘密情報が見つかれば失敗する再利用ワークフローです。`main.yml` とリリース用ワークフローの両方から呼ばれるので、ベースイメージ側の脆弱性はリリースを止める前に CI で見つかります。
-- `pypi-publish.yml` (表示名 **Release**): GitHub Release を公開したときに動きます。先に Docker スキャンとパッケージのビルドを行い、GHCR にイメージを push してから、最後に PyPI にアップロードします。
+- `pypi-publish.yml` (表示名 **Release**): GitHub Release を公開したときに動きます。先にゲート (Docker スキャン、パッケージのビルド、タグと PyPI の確認) を通し、GHCR にイメージを push してから、最後に PyPI にアップロードします。詳しくは下の「リリース手順」を参照してください。
 - `docs.yml`: 更新されたドキュメントを `gh-pages` ブランチに自動デプロイします。
 - `compatibility.yml`: netmiko / scrapli / ansible との相互運用テストです。手動実行のみです (`gh workflow run compatibility.yml --ref <branch>`)。
 

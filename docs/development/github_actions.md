@@ -6,7 +6,7 @@ A really nice feature to have always is a fully automated platform which tests t
 
 - `main.yml`: It ensures the correctness of the code. On every pull request and push it checks the code style, runs the test suite on Linux, builds the Docker image, and scans it with Trivy (`docker-scan`). Tag pushes, the weekly schedule (Monday 00:00 UTC) and manual runs (`gh workflow run main.yml --ref <branch>`) also run the full matrix on macOS and Windows.
 - `docker-scan.yml`: A reusable workflow that builds the runtime Docker image and fails on a CRITICAL / HIGH vulnerability that has a fixed version, or on a CRITICAL / HIGH secret found in the image. It is called by `main.yml` and by the release workflow, so a vulnerability in the base image shows up in CI before it can block a release.
-- `pypi-publish.yml` (shown as **Release**): Runs when a GitHub Release is published. It runs the Docker scan and the package build first, then pushes the image to GHCR, and uploads to PyPI last.
+- `pypi-publish.yml` (shown as **Release**): Runs when a GitHub Release is published. It runs its gates first (the Docker scan, the package build, and the tag and PyPI checks), then pushes the image to GHCR, and uploads to PyPI last. See [Releasing](#releasing).
 - `docs.yml`: It deploys automatically a newly updated documentation to the `gh-pages` branch.
 - `compatibility.yml`: Interop tests against netmiko / scrapli / ansible. Manual runs only (`gh workflow run compatibility.yml --ref <branch>`).
 

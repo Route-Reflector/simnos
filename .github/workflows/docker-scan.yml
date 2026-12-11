@@ -8,11 +8,10 @@
 #
 # The gate fails on CRITICAL / HIGH vulnerabilities that have a fixed version
 # and on CRITICAL / HIGH secrets found in the image (Trivy's default
-# scanners). A
-# vulnerability with no fix yet cannot be cleared by a rebuild, so it does not
-# block the release; it still appears in the SARIF report (Security tab).
-# Only linux/amd64 is scanned; the release rebuilds both architectures, so
-# arm64-specific findings are not gated.
+# scanners). A vulnerability with no fix yet cannot be cleared by a rebuild,
+# so it does not block the release; it still appears in the SARIF report
+# (Security tab). Only linux/amd64 is scanned; the release rebuilds both
+# architectures, so arm64-specific findings are not gated.
 name: Docker Scan
 on:
   workflow_call: ~
