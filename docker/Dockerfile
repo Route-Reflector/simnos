@@ -30,8 +30,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ============ Runtime ============
 FROM python:${PYTHON_VER}-alpine
 
-# Apply security updates to base image packages (e.g. zlib CVEs)
-RUN apk upgrade --no-cache
+# Apply security updates to base image packages (e.g. zlib CVEs), and drop
+# pip: the runtime only runs the prebuilt venv, and pip's vendored libraries
+# (msgpack / urllib3 / setuptools) lag behind their security fixes and fail
+# the release Trivy scan.
+RUN apk upgrade --no-cache \
+    && python -m pip uninstall --yes --root-user-action=ignore pip
 
 # Non-root user for security
 RUN addgroup -S -g 456 nonroot \
