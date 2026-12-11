@@ -464,10 +464,31 @@ class _FakeTcp:
 _NO_ATTR = object()
 
 
-def _ssh_transport(tcp: object) -> tuple[AsyncSSHProcessTransport, bytearray]:
-    """An AsyncSSHProcessTransport over a fake process whose SSH connection holds
-    *tcp* as its `_transport` (`_NO_ATTR` = the attribute does not exist)."""
+def _ssh_transport(conn: object) -> tuple[AsyncSSHProcessTransport, bytearray]:
+    """An AsyncSSHProcessTransport over a fake process whose channel holds *conn*
+    as its `_conn` (`_NO_ATTR` = the attribute does not exist)."""
     written = bytearray()
+
+    class _Channel:
+        pass
+
+    channel = _Channel()
+    if conn is not _NO_ATTR:
+        channel._conn = conn  # ty: ignore[unresolved-attribute]
+
+    class _Stdout:
+        def write(self, data: bytes) -> None:
+            written.extend(data)
+
+    class _Process:
+        stdout = _Stdout()
+
+    _Process.channel = channel  # ty: ignore[unresolved-attribute]
+    return AsyncSSHProcessTransport(cast("asyncssh.SSHServerProcess", _Process())), written
+
+
+def _conn_with(tcp: object) -> object:
+    """A fake SSH connection holding *tcp* as its `_transport` (`_NO_ATTR` = none)."""
 
     class _Conn:
         pass
@@ -475,35 +496,24 @@ def _ssh_transport(tcp: object) -> tuple[AsyncSSHProcessTransport, bytearray]:
     conn = _Conn()
     if tcp is not _NO_ATTR:
         conn._transport = tcp  # ty: ignore[unresolved-attribute]
-
-    class _Channel:
-        def get_connection(self) -> object:
-            return conn
-
-    class _Stdout:
-        def write(self, data: bytes) -> None:
-            written.extend(data)
-
-    class _Process:
-        channel = _Channel()
-        stdout = _Stdout()
-
-    return AsyncSSHProcessTransport(cast("asyncssh.SSHServerProcess", _Process())), written
+    return conn
 
 
 @pytest.mark.parametrize(
-    ("tcp", "sent"),
+    ("conn", "sent"),
     [
-        (_FakeTcp(closing=False), True),  # live connection: written
-        (_FakeTcp(closing=True), False),  # client gone, asyncssh not yet told
-        (None, False),  # asyncssh has already detached the transport
-        (_NO_ATTR, True),  # a future asyncssh without `_transport`: check skipped
+        (_conn_with(_FakeTcp(closing=False)), True),  # live connection: written
+        (_conn_with(_FakeTcp(closing=True)), False),  # client gone, asyncssh not yet told
+        (_conn_with(None), False),  # asyncssh has already detached the transport
+        (None, False),  # the channel is already cleaned up
+        (_conn_with(_NO_ATTR), True),  # a future asyncssh without these attributes:
+        (_NO_ATTR, True),  # the check is skipped
     ],
 )
-def test_ssh_send_stops_once_the_tcp_transport_closes(tcp, sent):
+def test_ssh_send_stops_once_the_tcp_transport_closes(conn, sent):
     """`send` refuses to write once the TCP transport under the SSH connection is
     closing, so a hung-up client gets no further writes (#379)."""
-    transport, written = _ssh_transport(tcp)
+    transport, written = _ssh_transport(conn)
     if sent:
         transport.send(b"x")
         assert written == b"x"
@@ -513,21 +523,18 @@ def test_ssh_send_stops_once_the_tcp_transport_closes(tcp, sent):
         assert written == b""
 
 
-def test_ssh_disconnect_errors_cover_connection_lost():
-    """A drain that was waiting on flow control raises asyncssh.ConnectionLost when
-    the client goes away; it is a disconnect, while protocol errors are not (#379)."""
-    disconnect = AsyncSSHProcessTransport.disconnect_errors
-    assert issubclass(asyncssh.ConnectionLost, disconnect)
-    assert issubclass(BrokenPipeError, disconnect)
-    assert not issubclass(asyncssh.ProtocolError, disconnect)
-
-
-def _read_until_prompt(channel: paramiko.Channel, prompt: bytes) -> None:
+def _read_until_prompt(channel: paramiko.Channel, prompt: bytes) -> bytes:
+    """Read until *prompt* ends the buffer; fail at once on EOF or after 10 s."""
     buf = b""
     deadline = time.monotonic() + 10
     while not buf.endswith(prompt):
-        assert time.monotonic() < deadline, f"no prompt; got {buf[-80:]!r}"
-        buf += channel.recv(65536)
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"no prompt; got {buf[-80:]!r}"
+        channel.settimeout(remaining)
+        chunk = channel.recv(65536)
+        assert chunk, f"server closed early; got {buf[-80:]!r}"
+        buf += chunk
+    return buf
 
 
 def _netmiko_like_session(port: int) -> None:
@@ -541,11 +548,12 @@ def _netmiko_like_session(port: int) -> None:
         channel = transport.open_session(timeout=10)
         channel.get_pty()
         channel.invoke_shell()
-        channel.settimeout(10)
         _read_until_prompt(channel, b"h0>")
-        for command in (b"terminal length 0\r", b"show interfaces\r"):  # ~22 KB of output
-            channel.sendall(command)
-            _read_until_prompt(channel, b"h0>")
+        channel.sendall(b"terminal length 0\r")
+        _read_until_prompt(channel, b"h0>")
+        channel.sendall(b"show interfaces\r")  # ~22 KB of output, read in full
+        output = _read_until_prompt(channel, b"h0>")
+        assert b"TenGigabitEthernet1/1/2 is up" in output, output[:200]
         channel.sendall(b"exit\r")
     finally:
         transport.close()

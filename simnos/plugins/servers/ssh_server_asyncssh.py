@@ -67,8 +67,6 @@ class AsyncSSHProcessTransport:
 
     def __init__(self, process: "asyncssh.SSHServerProcess") -> None:
         self._process = process
-        # Held here because the channel drops its connection reference on close.
-        self._conn = process.channel.get_connection()
 
     async def recv(self, n: int) -> bytes:
         while True:
@@ -85,23 +83,32 @@ class AsyncSSHProcessTransport:
     def _tcp_closing(self) -> bool:
         """True once the TCP transport under the SSH connection is closing (#379).
 
-        When the client has closed, the first failed socket send closes asyncio's
+        When the client has closed, the first write that fails closes asyncio's
         transport at once, but asyncssh only learns of it in `connection_lost`,
         which runs later on the loop. The driver echoes a recv chunk byte by byte
         without yielding (asyncssh's `drain` returns at once while its buffer has
         room), so until then each write still reaches the dead transport, which
         drops it and logs "socket.send() raised exception." from the fifth on.
-        Checking the transport stops the session at the first write instead.
+        Checking here stops the session at the next `send` instead.
 
-        asyncssh has no public accessor for this transport, so this reads its
-        `_transport` attribute: None once asyncssh has detached it (closed). If a
-        future asyncssh drops the attribute, the check is skipped and only the
-        warning can come back. Yielding to the loop in `drain` would avoid the
-        private attribute but costs a loop pass per echoed byte (measured: SSH
+        Writes this check cannot see can still add up to the warning: one `send`
+        that asyncssh splits into several SSH packets (a large response cut off
+        midway), and asyncssh's own writes when the session closes. The `exit`
+        hang-up of #379 stays below it.
+
+        asyncssh has no public accessor for the transport, so this reads private
+        attributes: the channel's `_conn` (None once the channel is cleaned up) and
+        the connection's `_transport` (None once asyncssh has detached it). If a
+        future asyncssh drops either attribute, the check is skipped and only the
+        warning can come back. Yielding to the loop in `drain` instead would avoid
+        the private attributes but costs a loop pass per echoed byte (measured: SSH
         sessions 1.5x-2.3x slower), so it is not used.
         """
-        tcp = getattr(self._conn, "_transport", _MISSING)
-        if tcp is _MISSING:
+        conn = getattr(self._process.channel, "_conn", _MISSING)
+        if conn is None:
+            return True
+        tcp = getattr(conn, "_transport", _MISSING)
+        if conn is _MISSING or tcp is _MISSING:
             return False
         return tcp is None or cast("asyncio.BaseTransport", tcp).is_closing()
 

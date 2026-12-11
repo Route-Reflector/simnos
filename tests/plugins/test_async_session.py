@@ -17,15 +17,16 @@ from simnos.core.resolved_command import ResolvedChallenge, ResolvedOutput, Tran
 from simnos.plugins.servers.async_session import (
     _CSI_ACTIONS,
     _LINE_MAX,
-    _call_handler,
     _consume_escape,
     _consume_terminator,
+    _HandlerError,
     _read_challenge_line,
     _resolve_rows,
     async_interactive_login,
     run_async_push_session,
 )
 from simnos.plugins.servers.ssh_server_asyncssh import AsyncSSHProcessTransport
+from simnos.plugins.servers.telnet_server import TelnetPushTransport
 from simnos.plugins.shell.cmd_shell import DispatchResult, PendingChallenge
 
 
@@ -346,20 +347,28 @@ class _SshLikeTransport(_RaisingTransport):
     disconnect_errors = AsyncSSHProcessTransport.disconnect_errors
 
 
+class _TelnetLikeTransport(_RaisingTransport):
+    """Uses the Telnet transport's real error tuples."""
+
+    io_errors = TelnetPushTransport.io_errors
+    disconnect_errors = TelnetPushTransport.disconnect_errors
+
+
 @pytest.mark.parametrize(
     ("transport_cls", "exc", "where", "level"),
     [
-        # A client that closed its end: a normal disconnect, logged like the read side (#379).
-        (_RaisingTransport, BrokenPipeError("Channel not open for sending"), "send", "DEBUG"),
-        (_RaisingTransport, ConnectionResetError("reset by peer"), "drain", "DEBUG"),  # Telnet's drain
-        (_SshLikeTransport, asyncssh.ConnectionLost("Connection lost"), "drain", "DEBUG"),  # SSH's drain
+        # A closed connection: a normal disconnect, logged like the read side (#379).
+        (_SshLikeTransport, BrokenPipeError("Channel not open for sending"), "send", "DEBUG"),
+        (_SshLikeTransport, asyncssh.ConnectionLost("Connection lost"), "drain", "DEBUG"),
+        (_TelnetLikeTransport, BrokenPipeError("Broken pipe"), "drain", "DEBUG"),
+        (_TelnetLikeTransport, ConnectionResetError("reset by peer"), "send", "DEBUG"),
         # Any other I/O failure is still a server-side error worth surfacing.
-        (_RaisingTransport, OSError("disk on fire"), "send", "ERROR"),
         (_SshLikeTransport, asyncssh.ProtocolError("bad packet"), "drain", "ERROR"),
+        (_TelnetLikeTransport, OSError("disk on fire"), "send", "ERROR"),
     ],
 )
 def test_write_failure_log_level(caplog, transport_cls, exc, where, level):
-    """A disconnect during a write logs at debug; other write failures stay errors (#379)."""
+    """A write on a closed connection logs at debug; other write failures stay errors (#379)."""
     caplog.set_level("DEBUG", logger="simnos.plugins.servers.async_session")
     _drive(transport_cls([b"show vlan\r"], exc, where), _FakeShell())
     records = [r for r in caplog.records if r.name == "simnos.plugins.servers.async_session"]
@@ -367,33 +376,59 @@ def test_write_failure_log_level(caplog, transport_cls, exc, where, level):
     assert str(exc) in records[0].getMessage()
 
 
-def test_handler_io_error_is_not_logged_as_a_disconnect(caplog):
-    """A ConnectionError raised by the command handler itself is a server-side
-    failure: it leaves the driver as a RuntimeError (the server logs it as a
-    session crash with its traceback) instead of a debug "disconnected" (#379)."""
+def _assert_handler_error(caplog, run) -> None:
+    """*run* raises a handler ConnectionRefusedError: it leaves the driver as a
+    `_HandlerError` (the server logs it as a session crash with its traceback),
+    not as a debug "connection closed during write" (#379)."""
     caplog.set_level("DEBUG", logger="simnos.plugins.servers.async_session")
-
-    async def _dispatch(line: str) -> DispatchResult:
-        raise ConnectionRefusedError("backend down")
-
-    with pytest.raises(RuntimeError) as excinfo:
-        asyncio.run(run_async_push_session(_FakeTransport([b"show vlan\r"]), _FakeShell(), _dispatch))
+    with pytest.raises(_HandlerError) as excinfo:
+        run()
     assert isinstance(excinfo.value.__cause__, ConnectionRefusedError)
     assert not [r for r in caplog.records if r.name == "simnos.plugins.servers.async_session"]
 
 
-def test_challenge_complete_io_error_is_not_logged_as_a_disconnect():
-    """The challenge `complete` call goes through the same handler guard (#379)."""
-
-    async def _complete(pending: object, entered: str) -> DispatchResult:
+def test_dispatch_io_error_is_a_handler_error(caplog):
+    async def _dispatch(line: str) -> DispatchResult:
         raise ConnectionRefusedError("backend down")
 
-    async def _main() -> None:
-        await _call_handler(_FakeTransport([]), _complete(None, ""))
+    _assert_handler_error(
+        caplog,
+        lambda: asyncio.run(run_async_push_session(_FakeTransport([b"show vlan\r"]), _FakeShell(), _dispatch)),
+    )
 
-    with pytest.raises(RuntimeError) as excinfo:
-        asyncio.run(_main())
-    assert isinstance(excinfo.value.__cause__, ConnectionRefusedError)
+
+def test_challenge_complete_io_error_is_a_handler_error(caplog):
+    """Driven through `_run_challenge`, so it pins the wiring, not just the guard."""
+    shell = _ChallengeShell()
+
+    async def _dispatch(line: str) -> DispatchResult:
+        return shell.dispatch(line)
+
+    async def _complete(pending: PendingChallenge, entered: str) -> DispatchResult:
+        raise ConnectionRefusedError("backend down")
+
+    transport = _FakeTransport([b"enable\r", _SEKRET + b"\r"])
+    _assert_handler_error(
+        caplog,
+        lambda: asyncio.run(run_async_push_session(transport, shell, _dispatch, complete=_complete)),
+    )
+
+
+def test_tab_completion_io_error_is_a_handler_error(caplog):
+    class _BrokenCompletionShell(_FakeShell):
+        def completion_candidates(self, prefix: str) -> list[str]:
+            raise ConnectionRefusedError("backend down")
+
+    shell = _BrokenCompletionShell()
+
+    async def _dispatch(line: str) -> DispatchResult:
+        return shell.dispatch(line)
+
+    transport = _FakeTransport([b"sh\t"])
+    _assert_handler_error(
+        caplog,
+        lambda: asyncio.run(run_async_push_session(transport, shell, _dispatch, editing=True)),
+    )
 
 
 # ---------------------------------------------------------------- line buffer bound + echo backpressure (#347)
