@@ -1,23 +1,19 @@
 """
 Device-class unit tests for the huawei_smartax Python plugin (T-14 / #230).
 
-This platform's e2e all-commands test is xfail'd (mode-changing
-callables cause netmiko ReadTimeout), so these unit tests are its only
-content-level verification. Producer-side pins: `make_display_board`
-table structure, the per-prompt branches of the dict-returning mode
-callables (`_return` / `disable` / `quit`), the `_add_whitespaces`
-alignment helper, and the DEFAULT_CONFIGURATION (yaml.j2) wiring.
+Producer-side pins for the remaining dynamic handler: `make_display_board`
+table structure, the `_add_whitespaces` alignment helper, and the
+DEFAULT_CONFIGURATION (yaml.j2) wiring. The former dict-returning mode
+callables (`_return` / `disable` / `quit`) migrated to static A3 transition
+data (#317 P-2; the migration's parity fixtures retired with the legacy
+inflow, #317 P-4).
 """
 
 import pytest
 
 from simnos.core.nos import Nos
 from simnos.plugins.nos import nos_plugins
-from simnos.plugins.nos.platforms_py.huawei_smartax import ENABLE_PROMPT, INITIAL_PROMPT
-from tests.plugins.nos.device_helpers import BASE_PROMPT, call_command
-
-INITIAL = INITIAL_PROMPT.format(base_prompt=BASE_PROMPT)
-ENABLE = ENABLE_PROMPT.format(base_prompt=BASE_PROMPT)
+from tests.plugins.nos.device_helpers import call_handler
 
 
 @pytest.fixture(scope="module")
@@ -38,7 +34,7 @@ def test_default_configuration_provides_boards(nos):
 
 
 def test_display_board_table_structure(nos):
-    out = call_command(nos, "display board", INITIAL)
+    out = call_handler(nos, "make_display_board", "display board", "user")
     lines = out.splitlines()
     header_lines = [line for line in lines if "SlotID" in line]
     assert len(header_lines) == 1
@@ -52,32 +48,6 @@ def test_display_board_table_structure(nos):
     slot_col = header.index("SlotID")
     assert all(len(row) == len(header) for row in data_rows)
     assert all(row[slot_col].isdigit() for row in data_rows)
-
-
-class TestModeCallables:
-    """Pin the per-prompt branches of the dict-returning mode callables.
-
-    The branches dispatch on the current_prompt *suffix* ('>' / '#' /
-    other), so 'bogus$' exercises the fallback branch.
-    """
-
-    def test_return_from_initial_prompt(self, nos):
-        assert call_command(nos, "return", INITIAL) == {"output": "", "new_prompt": INITIAL_PROMPT}
-
-    def test_return_from_enable_prompt(self, nos):
-        assert call_command(nos, "return", ENABLE) == {"output": "", "new_prompt": ENABLE_PROMPT}
-
-    def test_return_from_other_prompt(self, nos):
-        assert call_command(nos, "return", "bogus$") == {"output": "", "new_prompt": INITIAL_PROMPT}
-
-    def test_disable_from_enable_prompt(self, nos):
-        assert call_command(nos, "disable", ENABLE) == {"output": "", "new_prompt": INITIAL_PROMPT}
-
-    def test_disable_from_other_prompt_keeps_prompt(self, nos):
-        assert call_command(nos, "disable", "bogus$") == {"output": "", "new_prompt": "bogus$"}
-
-    def test_quit_exits(self, nos):
-        assert call_command(nos, "quit", INITIAL) == {"exit": True}
 
 
 class TestAddWhitespaces:

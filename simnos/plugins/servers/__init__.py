@@ -3,10 +3,10 @@ This module is the point of entry for server plugins in SIMNOS.
 
 """
 
-from .ssh_server_paramiko import ParamikoSshServer
+from .ssh_server_asyncssh import AsyncSshServer
 from .telnet_server import TelnetServer
 
 servers_plugins = {
-    "ParamikoSshServer": ParamikoSshServer,
+    "AsyncSshServer": AsyncSshServer,
     "TelnetServer": TelnetServer,
 }

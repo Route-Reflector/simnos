@@ -1,0 +1,7 @@
+command: display board
+type: simnos
+help: display board information
+mode:
+- user
+- enable
+handler: make_display_board

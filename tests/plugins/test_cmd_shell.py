@@ -1,11 +1,18 @@
 """
 Module to test the cmd_shell plugin.
+
+The fixture platform is the synthetic external custom asset
+(``tests/assets/synthetic_custom/`` + ``synthetic_custom_handlers.py``) — the
+same A3 dir + handler py shape every platform has since #317 P-4 (the legacy
+py-dict / ``from_dict`` vehicles this module used to build shells from are
+gone with the legacy base layer).
 """
 
+import cmd
+import contextlib
 import importlib
 import os
-import shutil
-import sys
+import pathlib
 import tempfile
 import threading
 import time
@@ -14,20 +21,29 @@ from unittest.mock import Mock, patch
 
 from netmiko import ConnectHandler
 import pytest
-import yaml
 
 from simnos.core.nos import Nos
-from simnos.core.simnos import SimNOS, simnos
-from simnos.plugins.shell.cmd_shell import HANDLER_ERROR_OUTPUT, CMDShell
-from tests.utils import set_attr
+from simnos.core.pydantic_models import EPHEMERAL_PORT
+from simnos.core.simnos import SimNOS
+
+# The module itself is imported too (as `cmd_shell_module` / `nos_registry`) so the
+# hot-reload e2e can monkeypatch the watcher's registry + package-root lookups.
+import simnos.plugins.nos as nos_registry
+from simnos.plugins.nos import nos_plugins
+import simnos.plugins.shell.cmd_shell as cmd_shell_module
+from simnos.plugins.shell.cmd_shell import HANDLER_ERROR_OUTPUT, CMDShell, build_resolved_platform
+from tests.utils import SYNTHETIC_CUSTOM_A3_DIR, SYNTHETIC_CUSTOM_HANDLERS, set_attr
+
+
+def _nos_from_synthetic_asset() -> Nos:
+    """Build a Nos from the committed synthetic custom platform (A3 dir + handler py)."""
+    return Nos(filename=[SYNTHETIC_CUSTOM_A3_DIR, SYNTHETIC_CUSTOM_HANDLERS])
 
 
 def make_cmd_shell_args() -> dict:
     """Build the CMDShell constructor kwargs shared across cmd_shell tests (SSoT)."""
     return {
-        "stdin": None,
-        "stdout": None,
-        "nos": Nos(filename="tests/assets/yaml_nos.yaml"),
+        "nos": _nos_from_synthetic_asset(),
         "nos_inventory_config": {},
         "base_prompt": "test",
         "is_running": threading.Event(),
@@ -41,11 +57,12 @@ def cmd_shell_args():
 
 
 def _expected_baseline(args: dict) -> dict:
-    """Attribute values a CMDShell takes with no optional kwargs."""
+    """Attribute values a CMDShell takes with no optional kwargs.
+
+    `ruler` / `completekey` were removed with the cmd.Cmd base in #303 P3-3.
+    """
     return {
         "intro": "Custom SSH Shell",
-        "ruler": "",
-        "completekey": "tab",
         "newline": "\r\n",
         "prompt": "test>",
         "base_prompt": args["base_prompt"],
@@ -57,25 +74,19 @@ def _expected_baseline(args: dict) -> dict:
     [
         ({}, {}),  # no optional kwargs (baseline)
         ({"intro": "Test Intro"}, {"intro": "Test Intro"}),
-        ({"ruler": "Test Ruler"}, {"ruler": "Test Ruler"}),
-        ({"completekey": "Test Completekey"}, {"completekey": "Test Completekey"}),
         ({"newline": "Test Newline"}, {"newline": "Test Newline"}),
         (
             {
                 "intro": "Test Intro",
-                "ruler": "Test Ruler",
-                "completekey": "Test Completekey",
                 "newline": "Test Newline",
             },
             {
                 "intro": "Test Intro",
-                "ruler": "Test Ruler",
-                "completekey": "Test Completekey",
                 "newline": "Test Newline",
             },
         ),
     ],
-    ids=["baseline", "intro", "ruler", "completekey", "newline", "all"],
+    ids=["baseline", "intro", "newline", "all"],
 )
 def test_init_kwargs(cmd_shell_args, override_kwargs, expected_override):
     """baseline + each optional kwarg; untouched attrs stay at their defaults."""
@@ -87,6 +98,359 @@ def test_init_kwargs(cmd_shell_args, override_kwargs, expected_override):
     assert shell.is_running is cmd_shell_args["is_running"]
     assert shell.nos is cmd_shell_args["nos"]
     assert shell.commands != {}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "",
+        "   ",
+        "\t",
+        "show version",
+        "show  version",
+        "sh ver",
+        "?",
+        "?show version",
+        "? show version",
+        "!foo",
+        "! foo",
+        "/foo",
+        "-x",
+        "1cmd",
+        "show-version",
+        "show ?",
+        "EOF",
+        "exit\r",
+    ],
+)
+def test_parseline_matches_stdlib_oracle(cmd_shell_args, line):
+    """`_parseline` stays byte-identical to the cmd.Cmd.parseline it replaced (#303 P3-3).
+
+    Production no longer depends on stdlib `cmd`; this test imports it only as a
+    reference oracle so any drift from the historical lexing contract (strip,
+    leading ``?`` -> ``help ``, no-``do_shell`` ``!`` fall-through, identchars
+    scan) fails loudly. SIMNOS defines no `do_shell`, matching a bare `cmd.Cmd()`.
+    """
+    shell = CMDShell(**cmd_shell_args)
+    assert shell._parseline(line) == cmd.Cmd().parseline(line)
+
+
+def test_no_do_shell_keeps_bang_fall_through():
+    """CMDShell defines no `do_shell`, which `_parseline`'s `!` branch relies on (#303 P3-3).
+
+    `_parseline` maps a leading `!` to `(None, None, line)` (fall-through to
+    `_default_`) precisely because there is no `do_shell` to route to, and
+    `dispatch` special-cases only EOF / help. This guards that contract: the
+    oracle test compares against a bare `cmd.Cmd()`, so a `do_shell` added to
+    CMDShell would silently change the `!` wire without failing it.
+    """
+    assert not hasattr(CMDShell, "do_shell")
+
+
+def _merged_platform(platform: str):
+    """Build the merged (BASIC < A3) `ResolvedPlatform` for a packaged platform.
+
+    Runs the same `Nos -> build_resolved_platform` path a connection takes, but
+    over the packaged registry entry (`nos_plugins[...]`) and without a server,
+    so a data-level merge assertion stays fast. No overlay / inventory layer.
+    """
+    return build_resolved_platform(Nos(filename=nos_plugins[platform]), {})
+
+
+@pytest.mark.parametrize(
+    ("platform", "command", "paging", "modes", "body_lines"),
+    [
+        # huawei `scroll` / arista `terminal length 0` carry `disables_paging:
+        # true` only in their A3 command; the empty legacy py stubs used to
+        # shadow them (py wins the merge and cannot carry the flag), so the P3-4
+        # pager never disabled at runtime. #320 dropped the stubs so A3 wins.
+        ("huawei_smartax", "scroll", True, {"user", "enable"}, None),
+        ("arista_eos", "terminal length 0", True, {"user", "enable"}, ["Pagination disabled."]),
+        # The `term …` alias inherits the target's flag + modes + body via the loader.
+        ("arista_eos", "term length 0", True, {"user", "enable"}, ["Pagination disabled."]),
+        # `terminal width 511` moved to A3 in the same sweep (its alias `term
+        # width 0` would otherwise dangle); it carries no flag, so pin False to
+        # guard against an over-broad disable.
+        ("arista_eos", "terminal width 511", False, {"user", "enable"}, ["Width set to 511 columns."]),
+        ("arista_eos", "term width 0", False, {"user", "enable"}, ["Width set to 511 columns."]),
+    ],
+)
+def test_a3_paging_flag_and_output_reach_merged_runtime(platform, command, paging, modes, body_lines):
+    """A3 `disables_paging` + modes + output reach the merged runtime (#320).
+
+    Originally pinned against the py-inflow shadowing bug class; that inflow is
+    gone (#317 P-3/P-4, a py `commands` dict is rejected at load), so these now
+    pin the A3 data end to end against any future merge rework.
+    `_render_response` joins body lines with the newline and absorbs trailing
+    newlines (via `splitlines()`), so the projected `body_lines` are the wire
+    lines a client sees — pinning the `.txt` bytes the py stubs used to serve.
+    The `modes` assert pins the mode constraint the py `prompt: [...]` used to
+    carry, so an A3 `mode:` narrowing (e.g. dropping `user`) fails here.
+    """
+    rc = _merged_platform(platform).commands[command]
+    assert rc.disables_paging is paging
+    assert rc.modes == modes
+    rendered = rc.output.render("x")
+    assert (rendered.splitlines() if rendered is not None else None) == body_lines
+
+
+# --- #317 P-3: native BASIC_COMMANDS (案F) ---
+
+
+def test_basic_commands_are_native_resolved_commands():
+    """BASIC_COMMANDS are frozen `ResolvedCommand` constants, valid in every mode (#317 P-3).
+
+    Being born resolved (no legacy-adapter round trip) they can be shared into
+    every merge without copying; empty `modes` keeps them reachable everywhere,
+    and platform data / overlay / inventory still override them by key.
+    """
+    basic = cmd_shell_module.BASIC_COMMANDS
+    assert set(basic) == {"exit", "_default_", "_ambiguous_", "_incomplete_"}
+    for name, rc in basic.items():
+        assert rc.name == name
+        assert rc.modes == frozenset()  # valid in every mode
+        assert rc.new_mode is None and rc.transitions is None
+    assert basic["exit"].exit is True
+    assert basic["_default_"].output.render("R1") == "Unknown command"
+
+
+def test_basic_ambiguous_placeholder_is_plain_literal():
+    """The `_ambiguous_` placeholder is a plain single-brace `{input}` literal (#317 P-3).
+
+    The `{{input}}` escape existed only for the legacy adapter's
+    `str.format`-field detection; native literal text carries the placeholder
+    dispatch actually substitutes (`str.replace`), so a reintroduced escape
+    would reach the wire as `{{input}}` garbage — pinned here.
+    """
+    out = cmd_shell_module.BASIC_COMMANDS["_ambiguous_"].output
+    assert out.kind == "literal"
+    assert out.text == '% Ambiguous command:  "{input}"'
+
+
+# --- #317 P-1: A3 handler channel + transitions (synthetic asset e2e) ---
+
+
+def _synthetic_a3_handler_platform(tmp_path, *, handler_ref="make_greeting"):
+    """Build a synthetic A3 dir + handler py exercising the P-1 channels (#317).
+
+    The A3 platform authors a `handler:` command (dynamic output), a `transitions:`
+    command (mode-conditional exit / new_mode), and an alias with a `mode:`
+    override; the py module ships the device class + the referenced handler. Returns
+    ``(a3_dir, py_file)`` for ``Nos(filename=[...])``.
+    """
+    root = tmp_path / "synplat"
+    (root / "commands").mkdir(parents=True)
+    (root / "platform.yaml").write_text(
+        "modes:\n"
+        '  user: {prompt: "{{ base_prompt }}>"}\n'
+        '  enable: {prompt: "{{ base_prompt }}#"}\n'
+        '  config: {prompt: "{{ base_prompt }}(config)#"}\n'
+        "initial_mode: user\n",
+        encoding="utf-8",
+    )
+    cmds = root / "commands"
+    cmds.joinpath("greet.yaml").write_text(
+        f"command: greet\ntype: simnos\nmode: [user, enable]\nhandler: {handler_ref}\n", encoding="utf-8"
+    )
+    cmds.joinpath("leave.yaml").write_text(
+        "command: leave\ntype: simnos\nmode: [user, enable, config]\ntransitions:\n"
+        "  user: {exit: true}\n  enable: {exit: true}\n  config: {new_mode: enable}\n",
+        encoding="utf-8",
+    )
+    cmds.joinpath("goto.yaml").write_text(
+        "command: goto enable\ntype: simnos\nmode: [user]\nnew_mode: enable\n", encoding="utf-8"
+    )
+    # A partial `transitions` map: valid in user+enable but keyed on enable only,
+    # so in user mode `eff` is None and the command stays put (#317 P-1, claude#3).
+    cmds.joinpath("partial.yaml").write_text(
+        "command: partial\ntype: simnos\nmode: [user, enable]\ntransitions:\n  enable: {new_mode: user}\n",
+        encoding="utf-8",
+    )
+    # A command carrying BOTH a dynamic `handler:` output and a `transitions:`
+    # transition — the two channels are orthogonal (#317 P-1, claude#2).
+    cmds.joinpath("dyn.yaml").write_text(
+        f"command: dyn\ntype: simnos\nmode: [enable]\nhandler: {handler_ref}\n"
+        "transitions:\n  enable: {new_mode: user}\n",
+        encoding="utf-8",
+    )
+    py = tmp_path / "synplat_handlers.py"
+    py.write_text(
+        "from simnos.plugins.nos.base_device import BaseDevice\n"
+        "class SynDev(BaseDevice):\n"
+        "    def make_greeting(self, device=None, *, base_prompt, current_mode, current_prompt, command):\n"
+        '        return f"hello from {current_mode}"\n'
+        # A vestigial *empty* dict must not trip the "py dict authoring was
+        # removed" load guard (only a non-empty one is an authoring attempt;
+        # merge-time in P-3, moved to `_from_module` in P-4).
+        "commands = {}\n",
+        encoding="utf-8",
+    )
+    return str(root), str(py)
+
+
+def test_p1_handler_ref_binds_at_merge(tmp_path):
+    """An A3 `handler:` ref is bound to the py callable at `build_resolved_platform` (#317 P-1)."""
+    a3_dir, py = _synthetic_a3_handler_platform(tmp_path)
+    nos = Nos(filename=[a3_dir, py])
+    platform = build_resolved_platform(nos, {})
+    greet = platform.commands["greet"]
+    assert greet.output.kind == "handler"
+    assert greet.output.handler is not None  # bound
+    assert greet.output.handler_ref == "make_greeting"
+
+
+def test_p1_unresolved_handler_ref_is_loud(tmp_path):
+    """A `handler:` ref with no matching py callable fails loudly at merge (#317 P-1)."""
+    a3_dir, py = _synthetic_a3_handler_platform(tmp_path, handler_ref="does_not_exist")
+    nos = Nos(filename=[a3_dir, py])
+    with pytest.raises(ValueError, match="not defined in the platform's py handler namespace"):
+        build_resolved_platform(nos, {})
+
+
+def _synthetic_shell(tmp_path):
+    a3_dir, py = _synthetic_a3_handler_platform(tmp_path)
+    nos = Nos(filename=[a3_dir, py])
+    running = threading.Event()
+    running.set()  # unset would make `_dispatch_general` treat every line as a shutdown close
+    return CMDShell(nos=nos, nos_inventory_config={}, base_prompt="R1", is_running=running)
+
+
+def test_p1_bound_handler_dispatches(tmp_path):
+    """The merge-bound handler produces dynamic output through `_dispatch_general` (#317 P-1)."""
+    shell = _synthetic_shell(tmp_path)  # starts in `user`
+    body, close, _challenge = shell._dispatch_general("greet")
+    assert body == "hello from user"
+    assert close is False
+
+
+def test_p1_transitions_exit_and_new_mode(tmp_path):
+    """A `transitions` map drives a per-mode exit / new_mode in dispatch (#317 P-1)."""
+    shell = _synthetic_shell(tmp_path)
+    # user mode: transitions[user] = exit -> session closes, no body.
+    body, close, _challenge = shell._dispatch_general("leave")
+    assert close is True
+    assert body is None
+    # config mode: transitions[config] = new_mode enable (no exit).
+    shell.current_mode = "config"
+    body, close, _challenge = shell._dispatch_general("leave")
+    assert close is False
+    assert shell.current_mode == "enable"
+
+
+def test_p1_static_new_mode_dispatch(tmp_path):
+    """A plain static `new_mode` still transitions unchanged (baseline byte-parity, #317 P-1)."""
+    shell = _synthetic_shell(tmp_path)
+    _body, close, _challenge = shell._dispatch_general("goto enable")
+    assert close is False
+    assert shell.current_mode == "enable"
+
+
+def test_p1_partial_transitions_map_stays_when_mode_absent(tmp_path):
+    """A `transitions` map missing the current mode = no transition (#317 P-1, claude#3)."""
+    shell = _synthetic_shell(tmp_path)  # user mode; `partial` keys enable only
+    _body, close, _challenge = shell._dispatch_general("partial")
+    assert close is False
+    assert shell.current_mode == "user"  # stayed — no entry for user
+    # And in enable mode its one entry fires.
+    shell.current_mode = "enable"
+    shell.prompt = "R1#"
+    shell._dispatch_general("partial")
+    assert shell.current_mode == "user"
+
+
+def test_p1_handler_and_transitions_are_orthogonal(tmp_path):
+    """A command with both `handler:` and `transitions:` renders handler output AND transitions (#317 P-1, claude#2)."""
+    shell = _synthetic_shell(tmp_path)
+    shell.current_mode = "enable"  # `dyn` is enable-only
+    shell.prompt = "R1#"
+    body, close, _challenge = shell._dispatch_general("dyn")
+    assert body == "hello from enable"  # handler output rendered
+    assert close is False
+    assert shell.current_mode == "user"  # transitions[enable] = new_mode user applied
+
+
+# --- #317 P-4: py module `commands` dict rejected at load ---
+
+
+def test_py_module_commands_dict_is_loud_at_load(tmp_path):
+    """A py module defining a non-empty `commands` dict fails `from_file` (#317 P-4).
+
+    P-3 rejected the dict at the merge (`nos.commands` was still an attribute);
+    P-4 removed the attribute, so the guard moved to the load boundary — the
+    "loads but never merges" silent-ignore window stays closed either way.
+    """
+    py = tmp_path / "dict_author.py"
+    py.write_text('commands = {"show x": {"output": "x"}}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="py dict authoring was removed"):
+        Nos(filename=str(py))
+
+
+@contextlib.contextmanager
+def tempfile_dir():
+    """A `tmp_path`-like context manager for the unittest-style classes.
+
+    The `TestCase` classes cannot take pytest fixtures; this provides the same
+    auto-cleaned temp dir for the helpers that build tmp A3 platforms.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        yield pathlib.Path(tmp)
+
+
+def _handler_dispatch_platform(tmp_path):
+    """A tmp A3 dir + handler py covering the handler dispatch contract cases.
+
+    Successor of the legacy dict-built `_make_callable_shell` platforms: each
+    command routes to a named handler function exercising one branch of the
+    `str | None` contract (#317 P-2) or the crash boundary (#241 / D4). The
+    `known` command is enable-only static output for the mode-mismatch case,
+    and `_default_` itself is a `handler:` command (dynamic fallback).
+    """
+    root = tmp_path / "handlerplat"
+    cmds = root / "commands"
+    cmds.mkdir(parents=True)
+    (root / "platform.yaml").write_text(
+        "modes:\n"
+        '  user: {prompt: "{{ base_prompt }}>"}\n'
+        '  enable: {prompt: "{{ base_prompt }}#"}\n'
+        "initial_mode: user\n",
+        encoding="utf-8",
+    )
+    table = {
+        "cmd str": ("ret_str", None),
+        "cmd brace": ("ret_brace", None),
+        "cmd dict": ("ret_dict", None),
+        "cmd crash": ("crash", None),
+        "cmd transition": ("ret_empty", "enable"),
+    }
+    for name, (handler, new_mode) in table.items():
+        body = f"command: {name}\ntype: simnos\nmode: [user]\nhandler: {handler}\n"
+        if new_mode:
+            body += f"new_mode: {new_mode}\n"
+        cmds.joinpath(name.replace(" ", "_") + ".yaml").write_text(body, encoding="utf-8")
+    cmds.joinpath("known.yaml").write_text(
+        "command: known\ntype: simnos\nmode: [enable]\noutput: known.txt\n", encoding="utf-8"
+    )
+    cmds.joinpath("known.txt").write_text("static\n", encoding="utf-8")
+    cmds.joinpath("default.yaml").write_text(
+        "command: _default_\ntype: simnos\nhandler: dyn_default\n", encoding="utf-8"
+    )
+    py = tmp_path / "handlerplat_handlers.py"
+    py.write_text(
+        "def ret_str(device, **kwargs):\n"
+        '    return "dynamic body"\n'
+        "def ret_brace(device, **kwargs):\n"
+        '    return "literal {brace} stays"\n'
+        "def ret_dict(device, **kwargs):\n"
+        '    return {"output": "", "new_mode": "enable"}\n'
+        "def ret_empty(device, **kwargs):\n"
+        '    return ""\n'
+        "def crash(device, **kwargs):\n"
+        '    raise RuntimeError("boom-for-log")\n'
+        "def dyn_default(device, **kwargs):\n"
+        "    return f\"dynamic unknown: {kwargs['command']}\"\n",
+        encoding="utf-8",
+    )
+    return str(root), str(py)
 
 
 # pylint: disable=too-many-public-methods
@@ -107,71 +471,35 @@ class TestCmdShell(TestCase):
         """Test the init method raises an error if nos_inventory_config is not provided."""
         with self.assertRaises(TypeError):
             # pylint: disable=no-value-for-parameter
-            CMDShell(nos=Nos(filename="tests/assets/yaml_nos.yaml"))  # ty: ignore[missing-argument]
+            CMDShell(nos=_nos_from_synthetic_asset())  # ty: ignore[missing-argument]
 
     def test_init_error_if_base_prompt_not_provided(self):
         """Test the init method raises an error if base_prompt is not provided."""
         with self.assertRaises(TypeError):
             # pylint: disable=no-value-for-parameter
-            CMDShell(nos=Nos(filename="tests/assets/yaml_nos.yaml"), nos_inventory_config={})  # ty: ignore[missing-argument]
+            CMDShell(nos=_nos_from_synthetic_asset(), nos_inventory_config={})  # ty: ignore[missing-argument]
 
     def test_init_error_if_is_running_not_provided(self):
         """Test the init method raises an error if is_running is not provided."""
         with self.assertRaises(TypeError):
             # pylint: disable=no-value-for-parameter
             CMDShell(  # ty: ignore[missing-argument]
-                nos=Nos(filename="tests/assets/yaml_nos.yaml"),
+                nos=_nos_from_synthetic_asset(),
                 nos_inventory_config={},
                 base_prompt="test",
             )
 
-    def test_init_broken_initial_prompt_falls_back_to_raw(self):
-        """A malformed initial_prompt template must not crash construction.
+    def test_dispatch_blank_line_no_output(self):
+        """A blank line dispatches to no output and does not close (was test_emptyline).
 
-        Pins #172: `__init__` used to call `.format()` unguarded, so a
-        broken template killed every connection to the host. The lenient
-        fallback keeps the session usable (raw template as prompt) and
-        logs the error for diagnosis.
+        The cmd.Cmd `emptyline` hook was removed in #303 P3-3; `dispatch` now
+        handles the empty case via `_parseline` returning a falsy parsed line.
         """
-        self.arguments["nos"] = Nos(
-            dict_args={
-                "name": "synth",
-                "initial_prompt": "{base_prompt.foo}>",
-                "commands": {"_default_": {"output": "% Unknown", "help": "default"}},
-            }
-        )
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell = CMDShell(**self.arguments)
-        self.assertEqual(shell.prompt, "{base_prompt.foo}>")
-        self.assertEqual(len(captured.output), 1)
-        self.assertTrue(any("error formatting initial_prompt" in msg for msg in captured.output))
-
-    def test_start(self):
-        """Test that the start method calls cmdloop."""
         shell = CMDShell(**self.arguments)
-        mock_cmdloop = set_attr(shell, "cmdloop", Mock())
-        shell.start()
-        mock_cmdloop.assert_called_once()
-
-    def test_stop(self):
-        """Test that the stop method writes "exit" to stdin."""
-        shell = CMDShell(**self.arguments)
-        stdin = set_attr(shell, "stdin", Mock())
-        shell.stop()
-        stdin.write.assert_called_once_with("exit\r\n")
-
-    def test_writeline(self):
-        """Test that the writeline method writes a line to stdout with a newline at the end."""
-        shell = CMDShell(**self.arguments)
-        stdout = set_attr(shell, "stdout", Mock())
-        shell.writeline("test")
-        stdout.write.assert_called_once_with("test\r\n")
-
-    def test_emptyline(self):
-        """Test that the emptyline method does nothing."""
-        shell = CMDShell(**self.arguments)
-        result = shell.emptyline()
-        self.assertIsNone(result)
+        shell.is_running.set()
+        result = shell.dispatch("")
+        self.assertIsNone(result.body)
+        self.assertFalse(result.close)
 
     def test_precmd(self):
         """Test that the precmd method returns the line."""
@@ -203,384 +531,220 @@ class TestCmdShell(TestCase):
         shell = CMDShell(**self.arguments)
         self.assertEqual(shell.postcmd(False, ""), False)
 
-    def test_do_help(self):
-        """Test that the do_help method writes the help message to stdout."""
+    def test_help_body(self):
+        """`_help_body` builds the current-mode help listing (was do_help).
+
+        `do_help` was removed in #303 P3-3; `dispatch` calls `_help_body`
+        directly when the parsed command is `help` (a leading `?` or `help`).
+        Listing order is the merged-dict insertion order: the BASIC `exit`
+        first, then the A3 commands (loader order: real commands by file stem,
+        aliases resolved last).
+        """
         shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.do_help("")
         expected_output: list[str] = [
             "exit                Exit commands shell",
             "enable              enter exec prompt",
-            "sh clock            ",
             "show clock          Display the system clock",
-            "terminal width 511  Set terminal width to 511",
+            "show marker         dynamic handler marker command",
             "terminal length 0   Set terminal length to 0",
+            "terminal width 511  Set terminal width to 511",
+            "sh clock            ",
         ]
-        writeline.assert_called_once_with("\r\n".join(expected_output))
+        self.assertEqual(shell._help_body(), "\r\n".join(expected_output))
 
-    def test__check_prompt_is_none(self):
-        """Test that the _check_prompt method returns the prompt."""
-        shell = CMDShell(**self.arguments)
-        # pylint: disable=protected-access
-        self.assertTrue(shell._check_prompt(None))
+    def test_help_body_alias_hidden_outside_target_modes(self):
+        """`_help_body` lists an alias only in its target modes (#264 / claude #2).
 
-    def test__check_prompt_str_is_normalized_before_reaching_here(self):
-        """A bare-str prompt never reaches `_check_prompt` at runtime.
-
-        Pins the lists-only read-side contract (#244 / D3): every load
-        path (yaml/py via `Nos`, inventory commands at shell init)
-        normalizes str -> [str] before commit, so the str branch was
-        removed here. The authoring sugar itself is covered end-to-end by
-        test_default_prompt_str_authoring_dispatches.
+        Intentional refinement over v2 (which listed prompt-less aliases in
+        every mode via the raw unmerged entry): `sh clock` aliases `show clock`
+        (modes user/enable), so it is listed in user mode but hidden in config.
+        Dispatch was already mode-scoped in v2; only the help listing changes.
         """
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        # yaml_nos.yaml authors prompts as bare strings; the shell must
-        # see them as lists after the load-path normalization.
-        prompt = shell.commands["show clock"]["prompt"]
-        self.assertIsInstance(prompt, list)
+        shell = CMDShell(**self.arguments)  # current_mode == "user"
+        self.assertIn("sh clock", shell._help_body())
+        shell.current_mode = "config"
+        self.assertNotIn("sh clock", shell._help_body())
 
-    def test__check_prompt_is_list(self):
-        """Test that the _check_prompt method returns the prompt."""
-        shell = CMDShell(**self.arguments)
-        # pylint: disable=protected-access
-        self.assertTrue(shell._check_prompt(["{base_prompt}>"]))
+    def test__in_current_mode_empty_modes_always_visible(self):
+        """A command with no declared modes is valid in every mode (#264 / D5).
 
-    def test__check_prompt_is_not_prompt(self):
-        """Test that the _check_prompt method returns False."""
-        shell = CMDShell(**self.arguments)
-        # pylint: disable=protected-access
-        # list form (the read-side contract is lists-only, #244/D3); formats to
-        # "test" which does not match the current prompt "test>", so -> False.
-        self.assertFalse(shell._check_prompt(["{base_prompt}"]))
-
-    def test_default_command_correct(self):
-        """Test that the default method does nothing."""
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.default("show clock")
-        writeline.assert_called_once_with("*21:01:33.000 AET 01 01 01 2022")
-
-    def test_default_command_with_alias(self):
-        """Test that the default method does nothing."""
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.default("sh clock")
-        writeline.assert_called_once_with("*21:01:33.000 AET 01 01 01 2022")
-
-    def test_default_command_is_function(self):
-        """Test that the default method does nothing."""
-        self.arguments["is_running"].set()
-        self.arguments["nos"] = Nos(filename="tests/assets/module.py")
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.default("show clock")
-        writeline.assert_called_once_with(time.ctime())
-
-    def _make_callable_dict_shell(self, output_callable):
-        """Build a shell whose 'cmd' command output is `output_callable`.
-
-        Consumer-side pins for the callable dispatch branch of
-        `default()` — originally the dict-returning cases (new_prompt
-        update / exit / output extraction, the counterpart of the
-        producer-side device-class tests in tests/plugins/nos/, T-14 /
-        #230), since #241 also the str-passthrough (D-b) and crash (D4)
-        pins. Plugin-loaded str returns are additionally covered by
-        test_default_command_is_function above.
-        """
-        self.arguments["is_running"].set()
-        self.arguments["nos"] = Nos(
-            dict_args={
-                "name": "synth",
-                "initial_prompt": "{base_prompt}>",
-                "commands": {
-                    "cmd": {
-                        "output": output_callable,
-                        "help": "dict-returning callable",
-                        "prompt": "{base_prompt}>",
-                    },
-                    "_default_": {
-                        "output": "% Unknown",
-                        "help": "default",
-                        "prompt": "{base_prompt}>",
-                    },
-                },
-            }
-        )
-        shell = CMDShell(**self.arguments)
-        return shell
-
-    def test_default_callable_dict_new_prompt(self):
-        """Callable dict with new_prompt updates the prompt (formatted)."""
-        shell = self._make_callable_dict_shell(lambda device, **kwargs: {"output": "", "new_prompt": "{base_prompt}#"})
-        writeline = set_attr(shell, "writeline", Mock())
-        stop = shell.default("cmd")
-        self.assertFalse(stop)
-        self.assertEqual(shell.prompt, "test#")
-        writeline.assert_called_once_with("")
-
-    def test_default_callable_dict_exit(self):
-        """Callable dict with exit=True signals shell termination."""
-        shell = self._make_callable_dict_shell(lambda device, **kwargs: {"exit": True})
-        writeline = set_attr(shell, "writeline", Mock())
-        stop = shell.default("cmd")
-        self.assertTrue(stop)
-        writeline.assert_not_called()
-
-    def test_default_callable_dict_output_only(self):
-        """Callable dict with output only writes it, prompt unchanged."""
-        shell = self._make_callable_dict_shell(lambda device, **kwargs: {"output": "dynamic body"})
-        writeline = set_attr(shell, "writeline", Mock())
-        stop = shell.default("cmd")
-        self.assertFalse(stop)
-        self.assertEqual(shell.prompt, "test>")
-        writeline.assert_called_once_with("dynamic body")
-
-    def _make_prompt_form_shell(self, prompt_value):
-        """Build a shell whose 'cmd' command uses the given `prompt` authoring form.
-
-        Both a bare str and a list are valid authoring sugar for `prompt`
-        (#244 / P-12c); these pins guard that the two forms keep
-        dispatching identically across the load-path normalization
-        (str -> [str] inside `Nos`).
-        """
-        self.arguments["is_running"].set()
-        self.arguments["nos"] = Nos(
-            dict_args={
-                "name": "synth",
-                "initial_prompt": "{base_prompt}>",
-                "commands": {
-                    "cmd": {
-                        "output": "form ok",
-                        "help": "prompt-form pin",
-                        "prompt": prompt_value,
-                    },
-                },
-            }
-        )
-        shell = CMDShell(**self.arguments)
-        return shell
-
-    def test_default_prompt_str_authoring_dispatches(self):
-        """A bare-str `prompt` matches the current prompt and dispatches."""
-        shell = self._make_prompt_form_shell("{base_prompt}>")
-        writeline = set_attr(shell, "writeline", Mock())
-        stop = shell.default("cmd")
-        self.assertFalse(stop)
-        writeline.assert_called_once_with("form ok")
-
-    def test_default_prompt_list_authoring_dispatches(self):
-        """A list `prompt` matches the current prompt and dispatches."""
-        shell = self._make_prompt_form_shell(["{base_prompt}>", "{base_prompt}#"])
-        writeline = set_attr(shell, "writeline", Mock())
-        stop = shell.default("cmd")
-        self.assertFalse(stop)
-        writeline.assert_called_once_with("form ok")
-
-    def test_inventory_commands_prompt_str_is_normalized_and_dispatches(self):
-        """Inventory-defined commands get the same str -> [str] normalization.
-
-        Pins the third commands inflow (#244 / D3, found during
-        implementation): `nos_inventory_config["commands"]` bypasses the
-        `Nos` load path, so the shell normalizes it at init — without
-        this, a bare-str prompt would be iterated char by char after the
-        read-side isinstance branch removal (a silent never-match).
-        """
-        self.arguments["is_running"].set()
-        self.arguments["nos_inventory_config"] = {
-            "commands": {
-                "inv cmd": {
-                    "output": "inventory ok",
-                    "help": "inventory-defined",
-                    "prompt": "{base_prompt}>",
-                },
-            },
-        }
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        self.assertEqual(shell.commands["inv cmd"]["prompt"], ["{base_prompt}>"])
-        stop = shell.default("inv cmd")
-        self.assertFalse(stop)
-        writeline.assert_called_once_with("inventory ok")
-
-    def test_default_command_not_matching_prompt(self):
-        """Test that the default method does nothing."""
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.default("show version")
-        writeline.assert_called_once_with("% Invalid input detected at '^' marker.")
-
-    def test_default_command_incorrect(self):
-        """Test that the default method does nothing."""
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.default("test")
-        writeline.assert_called_once_with("% Invalid input detected at '^' marker.")
-
-    def test_default_alias_target_missing_falls_back_default(self):
-        """An alias whose target command is gone degrades to `_default_`.
-
-        Pins #241 (G4/D4 例外境界): the alias-merge KeyError is a lenient
-        unknown-command path — it must answer with the `_default_` output
-        like any unknown command, never with the handler-crash response.
-        Guards the `_resolve_command` decomposition against widening the
-        exception boundary (1st design review 🦊 #2).
-        """
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.commands["broken alias"] = {"alias": "no such target"}
-        shell.default("broken alias")
-        writeline.assert_called_once_with("% Invalid input detected at '^' marker.")
-
-    def test_resolve_command_unknown_returns_none(self):
-        """`_resolve_command` degrades an unknown command to None.
-
-        Unit pin for the #241 decomposition: the unknown-command KeyError
-        is consumed inside the helper so `default()` needs no try block
-        around resolution.
+        A command whose authoring omitted `mode` resolves to an empty mode set,
+        which the engine treats as "valid everywhere" (BASIC `exit` is such a
+        command).
         """
         shell = CMDShell(**self.arguments)
-        # pylint: disable=protected-access
-        self.assertIsNone(shell._resolve_command("no such command"))
+        self.assertEqual(shell.commands["exit"].modes, frozenset())
+        self.assertTrue(shell._in_current_mode(shell.commands["exit"]))
+        shell.current_mode = "config"
+        self.assertTrue(shell._in_current_mode(shell.commands["exit"]))
 
-    def test_resolve_command_alias_target_missing_returns_none(self):
-        """`_resolve_command` degrades a missing alias target to None.
+    def test__in_current_mode_membership(self):
+        """A command is visible only in the modes it declares (#264 / D5).
 
-        Unit counterpart of test_default_alias_target_missing_falls_back
-        _default (#241): the alias-merge KeyError must stay inside the
-        helper, on the same lenient path as an unknown command.
+        `show clock` (authored for user/enable) is visible in those modes and
+        hidden in config.
         """
-        shell = CMDShell(**self.arguments)
-        shell.commands["broken alias"] = {"alias": "no such target"}
-        # pylint: disable=protected-access
-        self.assertIsNone(shell._resolve_command("broken alias"))
+        shell = CMDShell(**self.arguments)  # current_mode == "user"
+        clock = shell.commands["show clock"]
+        self.assertEqual(clock.modes, frozenset({"user", "enable"}))
+        self.assertTrue(shell._in_current_mode(clock))
+        shell.current_mode = "config"
+        self.assertFalse(shell._in_current_mode(clock))
 
-    def test_resolve_command_alias_merges_target(self):
-        """`_resolve_command` merges the alias target under the alias keys.
-
-        Pins the `{**commands[target], **cmd_data}` merge order (#241):
-        the alias entry's own keys win over the target's.
-        """
-        shell = CMDShell(**self.arguments)
-        # pylint: disable=protected-access
-        merged = shell._resolve_command("sh clock")
-        assert merged is not None
-        self.assertEqual(merged["output"], "*21:01:33.000 AET 01 01 01 2022")
-        self.assertEqual(merged["alias"], "show clock")
-
-    def test_invoke_callable_str_return_normalized(self):
-        """`_invoke_callable` wraps a str return into a CommandResult dict.
-
-        Pins the #241/D2 consumer-side normalization: a plain str return
-        is sugar for `{"output": <str>}`, so the dispatch body only ever
-        consumes the dict form.
-        """
-        shell = CMDShell(**self.arguments)
-        # pylint: disable=protected-access
-        result = shell._invoke_callable(lambda device, **kwargs: "body", "cmd")
-        self.assertEqual(result, {"output": "body"})
-
-    def test_invoke_callable_none_return_normalized(self):
-        """`_invoke_callable` wraps a None return (= write nothing) too."""
-        shell = CMDShell(**self.arguments)
-        # pylint: disable=protected-access
-        result = shell._invoke_callable(lambda device, **kwargs: None, "cmd")
-        self.assertEqual(result, {"output": None})
-
-    def test_invoke_callable_dict_return_passthrough(self):
-        """`_invoke_callable` passes a CommandResult dict through unchanged."""
-        shell = CMDShell(**self.arguments)
-        # pylint: disable=protected-access
-        result = shell._invoke_callable(lambda device, **kwargs: {"output": "x", "exit": True}, "cmd")
-        self.assertEqual(result, {"output": "x", "exit": True})
-
-    def _make_callable_default_shell(self):
-        """Build a shell whose `_default_` output is a callable.
-
-        No shipped plugin has a callable `_default_` (yaml cannot express
-        one; the py plugins use strings), but the Python API
-        (`SimNOS(inventory=dict)`) can reach it — these pins fix the #241
-        unification: both the unknown-command and the prompt-mismatch
-        fallback invoke the callable through `_invoke_callable` (the old
-        code degraded to a fixed error string / leaked the function repr
-        respectively).
-        """
+    def test_dispatch_general_command_correct(self):
+        """A known command returns its rendered body and does not close (was default)."""
         self.arguments["is_running"].set()
-        self.arguments["nos"] = Nos(
-            dict_args={
-                "name": "synth",
-                "initial_prompt": "{base_prompt}>",
-                "commands": {
-                    "known": {
-                        "output": "static",
-                        "help": "enable-mode only",
-                        "prompt": "{base_prompt}#",
-                    },
-                    "_default_": {
-                        "output": lambda device, **kwargs: f"dynamic unknown: {kwargs['command']}",
-                        "help": "callable default",
-                    },
-                },
-            }
-        )
         shell = CMDShell(**self.arguments)
-        return shell
+        body, close, _challenge = shell._dispatch_general("show clock")
+        self.assertEqual(body, "*21:01:33.000 AET 01 01 01 2022\n")
+        self.assertFalse(close)
 
-    def test_default_callable_default_invoked_on_unknown_command(self):
-        """An unknown command invokes a callable `_default_` (#241)."""
-        shell = self._make_callable_default_shell()
-        writeline = set_attr(shell, "writeline", Mock())
-        stop = shell.default("nope")
-        self.assertFalse(stop)
-        writeline.assert_called_once_with("dynamic unknown: nope")
-
-    def test_default_callable_default_invoked_on_prompt_mismatch(self):
-        """A prompt mismatch invokes a callable `_default_` (#241).
-
-        The old code never invoked it on this path — `_safe_format`
-        swallowed the AttributeError and the function repr leaked to the
-        wire. The unification fixes that display bug.
-        """
-        shell = self._make_callable_default_shell()
-        writeline = set_attr(shell, "writeline", Mock())
-        stop = shell.default("known")  # requires "test#", current prompt is "test>"
-        self.assertFalse(stop)
-        writeline.assert_called_once_with("dynamic unknown: known")
-
-    def test_default_callable_default_dict_return_gets_full_dispatch(self):
-        """A dict-returning callable `_default_` gets the same dispatch (#241).
-
-        Pins that the unification is complete: a callable `_default_`
-        flows through `_invoke_callable` like any handler, so its dict
-        return's `new_prompt` (and `exit`) take effect. Unreachable in
-        the old code (the callable was never invoked on these paths).
-        """
+    def test_dispatch_general_command_with_alias(self):
+        """An alias resolves to the same body as its target (was default)."""
         self.arguments["is_running"].set()
-        self.arguments["nos"] = Nos(
-            dict_args={
-                "name": "synth",
-                "initial_prompt": "{base_prompt}>",
-                "commands": {
-                    "_default_": {
-                        "output": lambda device, **kwargs: {"output": "locked out", "new_prompt": "{base_prompt}#"},
-                        "help": "dict-returning callable default",
-                    },
-                },
-            }
-        )
         shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        stop = shell.default("nope")
-        self.assertFalse(stop)
-        self.assertEqual(shell.prompt, "test#")
-        writeline.assert_called_once_with("locked out")
+        body, close, _challenge = shell._dispatch_general("sh clock")
+        self.assertEqual(body, "*21:01:33.000 AET 01 01 01 2022\n")
+        self.assertFalse(close)
 
-    def test_default_handler_crash_writes_fixed_error_line(self):
+    def test_dispatch_general_command_is_handler(self):
+        """A bound-handler command returns its computed body (was default)."""
+        self.arguments["is_running"].set()
+        shell = CMDShell(**self.arguments)
+        body, close, _challenge = shell._dispatch_general("show marker")
+        self.assertEqual(body, "SYNTHETIC-CUSTOM-MARKER")
+        self.assertFalse(close)
+
+    def _make_handler_shell(self, tmp_path):
+        """Build a shell over the handler-dispatch tmp platform.
+
+        Consumer-side pins for the handler dispatch branch of
+        `_dispatch_general`: the str / None returns, the crash boundary (D4)
+        and the str|None contract violation (#317 P-2 — the dict-return
+        `CommandResult` form is gone; a transition rides the command's own
+        static `new_mode`).
+        """
+        a3_dir, py = _handler_dispatch_platform(tmp_path)
+        self.arguments["is_running"].set()
+        self.arguments["nos"] = Nos(filename=[a3_dir, py])
+        return CMDShell(**self.arguments)
+
+    def test_dispatch_handler_with_static_new_mode_transitions(self):
+        """A handler command's static new_mode transitions the shell (#317 P-2).
+
+        The former dict-return `new_mode` is gone; the transition is the
+        command's own static data and applies alongside the handler body.
+        """
+        with tempfile_dir() as tmp_path:
+            shell = self._make_handler_shell(tmp_path)
+            body, close, _challenge = shell._dispatch_general("cmd transition")
+            self.assertFalse(close)
+            self.assertEqual(shell.current_mode, "enable")
+            self.assertEqual(shell.prompt, "test#")
+            self.assertEqual(body, "")
+
+    def test_dispatch_handler_str_output(self):
+        """A str-returning handler's body is served, prompt unchanged."""
+        with tempfile_dir() as tmp_path:
+            shell = self._make_handler_shell(tmp_path)
+            body, close, _challenge = shell._dispatch_general("cmd str")
+            self.assertFalse(close)
+            self.assertEqual(shell.prompt, "test>")
+            self.assertEqual(body, "dynamic body")
+
+    def test_dispatch_handler_dict_return_is_contract_violation(self):
+        """A dict-returning handler answers HANDLER_ERROR_OUTPUT (#317 P-2).
+
+        The `CommandResult` dict form was removed with the legacy py-dict
+        authoring; a plugin still returning one must fail loud in the log and
+        real-NOS-style on the wire — with no transition side effect.
+        """
+        with tempfile_dir() as tmp_path:
+            shell = self._make_handler_shell(tmp_path)
+            with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
+                body, close, _challenge = shell._dispatch_general("cmd dict")
+            self.assertFalse(close)
+            self.assertEqual(body, HANDLER_ERROR_OUTPUT)
+            self.assertEqual(shell.current_mode, "user")  # the dict's new_mode is dead
+            self.assertTrue(any("contract is str | None" in msg for msg in captured.output))
+
+    def test_dispatch_command_not_matching_mode(self):
+        """A command not valid in the current mode answers with `_default_`."""
+        self.arguments["is_running"].set()
+        shell = CMDShell(**self.arguments)
+        body, _close, _challenge = shell._dispatch_general("show version")
+        self.assertEqual(body, "% Invalid input detected at '^' marker.\n")
+
+    def test_dispatch_command_incorrect(self):
+        """An unknown command answers with the `_default_` output."""
+        self.arguments["is_running"].set()
+        shell = CMDShell(**self.arguments)
+        body, _close, _challenge = shell._dispatch_general("test")
+        self.assertEqual(body, "% Invalid input detected at '^' marker.\n")
+
+    def test_invoke_handler_str_return_passthrough(self):
+        """`_invoke_handler` returns a str body verbatim (#317 P-2 output-only contract)."""
+        shell = CMDShell(**self.arguments)
+        self.assertEqual(shell._invoke_handler(lambda device, **kwargs: "body", "cmd"), "body")
+
+    def test_invoke_handler_none_return_passthrough(self):
+        """`_invoke_handler` returns None (= write nothing) verbatim."""
+        shell = CMDShell(**self.arguments)
+        self.assertIsNone(shell._invoke_handler(lambda device, **kwargs: None, "cmd"))
+
+    def test_invoke_handler_non_str_return_is_loud(self):
+        """A non-str|None return answers HANDLER_ERROR_OUTPUT with an ERROR log (#317 P-2).
+
+        Same shape as the crash boundary: broken plugin code never puts
+        garbage (or a stringified dict/list) on the wire.
+        """
+        shell = CMDShell(**self.arguments)
+        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
+            # ty flags the deliberate contract break (list is not str | None) — that
+            # break is exactly what this test pins.
+            result = shell._invoke_handler(lambda device, **kwargs: ["not", "a", "str"], "cmd")  # ty: ignore[invalid-argument-type]
+        self.assertEqual(result, HANDLER_ERROR_OUTPUT)
+        self.assertTrue(any("contract is str | None" in msg for msg in captured.output))
+
+    def test_invoke_handler_receives_current_mode(self):
+        """`_invoke_handler` passes the current mode name to the handler (#264)."""
+        shell = CMDShell(**self.arguments)
+        seen = {}
+
+        def handler(device, **kwargs):
+            seen.update(kwargs)
+            return "ok"
+
+        shell._invoke_handler(handler, "cmd")
+        self.assertEqual(seen["current_mode"], shell.current_mode)
+
+    def test_dispatch_handler_default_invoked_on_unknown_command(self):
+        """An unknown command invokes a `handler:` `_default_` (#241).
+
+        No shipped platform has a dynamic `_default_`, but the A3 `handler:`
+        channel can author one — these pins fix the #241 unification: both the
+        unknown-command and the mode-mismatch fallback invoke it through
+        `_invoke_handler`.
+        """
+        with tempfile_dir() as tmp_path:
+            shell = self._make_handler_shell(tmp_path)
+            body, close, _challenge = shell._dispatch_general("nope")
+            self.assertFalse(close)
+            self.assertEqual(body, "dynamic unknown: nope")
+
+    def test_dispatch_handler_default_invoked_on_mode_mismatch(self):
+        """A mode mismatch invokes a `handler:` `_default_` (#241 / #264).
+
+        `known` is enable-only; typed in user mode it misses, and the fallback
+        invokes the dynamic `_default_` through `_invoke_handler`.
+        """
+        with tempfile_dir() as tmp_path:
+            shell = self._make_handler_shell(tmp_path)
+            body, close, _challenge = shell._dispatch_general("known")  # valid only in enable, current mode is user
+            self.assertFalse(close)
+            self.assertEqual(body, "dynamic unknown: known")
+
+    def test_dispatch_handler_crash_writes_fixed_error_line(self):
         """A crashing handler answers with HANDLER_ERROR_OUTPUT only.
 
         Pins #241/D4: real NOSes never print Python tracebacks, and the
@@ -588,18 +752,14 @@ class TestCmdShell(TestCase):
         Netmiko-side parsers chew on stack frames and leaked internal
         paths. The wire now gets the fixed one-liner; the session stays up.
         """
+        with tempfile_dir() as tmp_path:
+            shell = self._make_handler_shell(tmp_path)
+            with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR"):
+                body, close, _challenge = shell._dispatch_general("cmd crash")
+            self.assertFalse(close)
+            self.assertEqual(body, HANDLER_ERROR_OUTPUT)
 
-        def crash(device, **kwargs):
-            raise RuntimeError("boom")
-
-        shell = self._make_callable_dict_shell(crash)
-        writeline = set_attr(shell, "writeline", Mock())
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR"):
-            stop = shell.default("cmd")
-        self.assertFalse(stop)
-        writeline.assert_called_once_with(HANDLER_ERROR_OUTPUT)
-
-    def test_default_handler_crash_logs_full_traceback(self):
+    def test_dispatch_handler_crash_logs_full_traceback(self):
         """A crashing handler's traceback goes to the server log.
 
         Pins #241/D4 (the diagnosability half): dropping the wire
@@ -607,298 +767,54 @@ class TestCmdShell(TestCase):
         full `traceback.format_exc()` including the original exception,
         same shape as the hot-reload guard (#232).
         """
+        with tempfile_dir() as tmp_path:
+            shell = self._make_handler_shell(tmp_path)
+            with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
+                shell._dispatch_general("cmd crash")
+            self.assertEqual(len(captured.output), 1)
+            self.assertIn("handler crashed", captured.output[0])
+            self.assertIn("RuntimeError: boom-for-log", captured.output[0])
+            self.assertIn("Traceback", captured.output[0])
 
-        def crash(device, **kwargs):
-            raise RuntimeError("boom-for-log")
+    def test_dispatch_handler_str_output_passed_through_unformatted(self):
+        """Handler str output is written verbatim (#241 / D-b).
 
-        shell = self._make_callable_dict_shell(crash)
-        # crash-path guard: default() writes HANDLER_ERROR_OUTPUT via writeline,
-        # and stdout is None, so writeline must be mocked even though this test
-        # only asserts on the log (return unused → bare set_attr).
-        set_attr(shell, "writeline", Mock())
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.default("cmd")
-        self.assertEqual(len(captured.output), 1)
-        self.assertIn("handler crashed", captured.output[0])
-        self.assertIn("RuntimeError: boom-for-log", captured.output[0])
-        self.assertIn("Traceback", captured.output[0])
+        Handlers render themselves, so literal braces in a handler's output
+        (e.g. JSON-ish device output) reach the wire untouched, with no
+        render step and no error log.
+        """
+        with tempfile_dir() as tmp_path:
+            shell = self._make_handler_shell(tmp_path)
+            with self.assertNoLogs("simnos.plugins.shell.cmd_shell", level="ERROR"):
+                body, close, _challenge = shell._dispatch_general("cmd brace")
+            self.assertFalse(close)
+            self.assertEqual(body, "literal {brace} stays")
 
-    def test_default_silent_fallback_on_keyerror(self):
-        """`KeyError` failure mode of `.format()` is silently logged.
+    def test_dispatch_command_transitions_mode(self):
+        """A command with a new_mode transitions the shell and re-renders the prompt.
 
-        Pins #162: `cmd_shell.default()` is intentionally lenient about
-        yaml format errors (silent log + raw passthrough), in contrast
-        to `tasks.render_template` which raises `RuntimeError` at build
-        time. The runtime catch set is kept aligned with the build-time
-        counterpart at `(KeyError, IndexError, ValueError)`, so both
-        paths cover the same `str.format()` failure modes; only the
-        action (raise vs silent) differs.
+        `enable` (synthetic_custom) declares new_mode=enable; dispatching it
+        from the initial user mode moves current_mode to enable and the prompt
+        to "test#" (the enable prompt rendered at base_prompt "test").
         """
         self.arguments["is_running"].set()
         shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.commands["broken_key_cmd"] = {
-            "output": "value is {unknown_key}",
-            "prompt": ["{base_prompt}>"],
-        }
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.default("broken_key_cmd")
-        self.assertEqual(len(captured.output), 1)
-        self.assertTrue(any("error formatting output" in msg and "broken_key_cmd" in msg for msg in captured.output))
-        writeline.assert_called_once_with("value is {unknown_key}")
+        shell._dispatch_general("enable")
+        self.assertEqual(shell.current_mode, "enable")
+        self.assertEqual(shell.prompt, "test#")
 
-    def test_default_silent_fallback_on_valueerror(self):
-        """`ValueError` failure mode of `.format()` is silently logged.
-
-        Pins #162: covers the malformed-brace path (a bare `{` with no
-        closing `}`). Same lenient-runtime contract as the `KeyError`
-        case — the catch set `(KeyError, IndexError, ValueError)`
-        mirrors `tasks.render_template`.
-        """
+    def test_dispatch_command_exit(self):
+        """An exit command closes the session (was default returning True)."""
         self.arguments["is_running"].set()
         shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.commands["broken_brace_cmd"] = {
-            "output": "value is {broken",
-            "prompt": ["{base_prompt}>"],
-        }
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.default("broken_brace_cmd")
-        self.assertEqual(len(captured.output), 1)
-        self.assertTrue(any("error formatting output" in msg and "broken_brace_cmd" in msg for msg in captured.output))
-        writeline.assert_called_once_with("value is {broken")
+        _body, close, _challenge = shell._dispatch_general("exit")
+        self.assertTrue(close)
 
-    def test_default_silent_fallback_on_indexerror(self):
-        """`IndexError` failure mode of `.format()` is silently logged.
-
-        Pins #162: covers the positional-placeholder path (`{}` / `{N}`
-        against an empty positional-args tuple). Same lenient-runtime
-        contract as the other two cases; together the three tests pin
-        each member of the catch set `(KeyError, IndexError, ValueError)`
-        shared with `tasks.render_template`.
-        """
+    def test_dispatch_eof_closes_session(self):
+        """`dispatch("EOF")` closes the session (was do_EOF returning True)."""
         self.arguments["is_running"].set()
         shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.commands["broken_pos_cmd"] = {
-            "output": "value is {}",
-            "prompt": ["{base_prompt}>"],
-        }
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.default("broken_pos_cmd")
-        self.assertEqual(len(captured.output), 1)
-        self.assertTrue(any("error formatting output" in msg and "broken_pos_cmd" in msg for msg in captured.output))
-        writeline.assert_called_once_with("value is {}")
-
-    def test_default_silent_fallback_on_attributeerror(self):
-        """`AttributeError` failure mode of `.format()` is silently logged.
-
-        Pins #171: attribute access (`{base_prompt.foo}`) used to escape
-        the 3-tuple catch set — and the output format sits *outside* the
-        broad try block of `default()`, so this crashed the whole shell
-        session instead of just leaking a traceback. Now covered by the
-        shared 5-tuple `FORMAT_ERRORS`.
-        """
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.commands["broken_attr_cmd"] = {
-            "output": "value is {base_prompt.foo}",
-            "prompt": ["{base_prompt}>"],
-        }
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.default("broken_attr_cmd")
-        self.assertEqual(len(captured.output), 1)
-        self.assertTrue(any("error formatting output" in msg and "broken_attr_cmd" in msg for msg in captured.output))
-        writeline.assert_called_once_with("value is {base_prompt.foo}")
-
-    def test_default_silent_fallback_on_typeerror(self):
-        """`TypeError` failure mode of `.format()` is silently logged.
-
-        Pins #171: item access on the str argument (`{base_prompt[bad]}`)
-        raises `TypeError` ("string indices must be integers"), the fifth
-        and last member of `FORMAT_ERRORS`. Together the five fallback
-        tests pin every member of the catch set shared with
-        `tasks.render_template`.
-        """
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.commands["broken_item_cmd"] = {
-            "output": "value is {base_prompt[bad]}",
-            "prompt": ["{base_prompt}>"],
-        }
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.default("broken_item_cmd")
-        self.assertEqual(len(captured.output), 1)
-        self.assertTrue(any("error formatting output" in msg and "broken_item_cmd" in msg for msg in captured.output))
-        writeline.assert_called_once_with("value is {base_prompt[bad]}")
-
-    def test_default_new_prompt_format_failure_keeps_prompt(self):
-        """A broken cmd_data new_prompt does not transition the prompt.
-
-        Pins #172: the new_prompt format used to bubble into the broad
-        `except Exception`, leaking a traceback into the user output.
-        Now the failure is a silent log, the session stays on the current
-        prompt, and the command output is still written normally.
-        """
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.commands["broken_np_cmd"] = {
-            "output": "mode change attempted",
-            "prompt": ["{base_prompt}>"],
-            "new_prompt": "{base_prompt.foo}#",
-        }
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            stop = shell.default("broken_np_cmd")
-        self.assertFalse(stop)
-        self.assertEqual(shell.prompt, "test>")
-        self.assertEqual(len(captured.output), 1)
-        self.assertTrue(any("error formatting new_prompt" in msg and "broken_np_cmd" in msg for msg in captured.output))
-        writeline.assert_called_once_with("mode change attempted")
-
-    def test_default_callable_dict_new_prompt_format_failure(self):
-        """A broken callable-dict new_prompt does not transition the prompt.
-
-        Pins #172 (callable dict path, symmetric to the cmd_data path
-        above): format failure is a silent log + no transition, and no
-        traceback reaches the wire. The callable's own exceptions are
-        out of scope here — they answer with HANDLER_ERROR_OUTPUT since
-        #241/D4 (see test_default_handler_crash_writes_fixed_error_line).
-        """
-        shell = self._make_callable_dict_shell(
-            lambda device, **kwargs: {"output": "body", "new_prompt": "{base_prompt.foo}#"}
-        )
-        writeline = set_attr(shell, "writeline", Mock())
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            stop = shell.default("cmd")
-        self.assertFalse(stop)
-        self.assertEqual(shell.prompt, "test>")
-        self.assertEqual(len(captured.output), 1)
-        self.assertTrue(any("error formatting new_prompt" in msg and "'cmd'" in msg for msg in captured.output))
-        writeline.assert_called_once_with("body")
-
-    def test_default_callable_dict_output_passed_through_unformatted(self):
-        """Callable-dict output skips `_safe_format` entirely (#241 / D-b).
-
-        New contract pin (rewritten from the pre-#241 raw-fallback pin):
-        handlers format themselves, so brace-containing device output is
-        written verbatim — no format attempt, hence **no error log**
-        (the old chain logged a FORMAT_ERRORS failure before falling back
-        to the same raw string). The skip applies to dict output exactly
-        like str returns: the flag is set at invoke time, not by return
-        shape.
-        """
-        shell = self._make_callable_dict_shell(lambda device, **kwargs: {"output": "value is {base_prompt.foo}"})
-        writeline = set_attr(shell, "writeline", Mock())
-        with self.assertNoLogs("simnos.plugins.shell.cmd_shell", level="ERROR"):
-            stop = shell.default("cmd")
-        self.assertFalse(stop)
-        writeline.assert_called_once_with("value is {base_prompt.foo}")
-
-    def test_default_callable_str_output_passed_through_unformatted(self):
-        """Callable str output skips `_safe_format` too (#241 / D-b).
-
-        The str-return twin of the dict pin above: literal braces in a
-        handler's rendered output (e.g. JSON-ish device output) reach the
-        wire untouched instead of tripping FORMAT_ERRORS into a logged
-        raw fallback.
-        """
-        shell = self._make_callable_dict_shell(lambda device, **kwargs: "literal {brace} stays")
-        writeline = set_attr(shell, "writeline", Mock())
-        with self.assertNoLogs("simnos.plugins.shell.cmd_shell", level="ERROR"):
-            stop = shell.default("cmd")
-        self.assertFalse(stop)
-        writeline.assert_called_once_with("literal {brace} stays")
-
-    def test_default_broken_prompt_treated_as_non_match(self):
-        """A command with a broken prompt template is just unreachable.
-
-        Pins #172: `_check_prompt` used to leak the format error into the
-        broad `except Exception` (traceback in output). Now the broken
-        candidate is a logged non-match and the shell answers with the
-        unknown-command output, session intact.
-        """
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        # Injected directly into shell.commands (bypassing the load
-        # paths), so the list form is used per the #244 / D3 contract.
-        shell.commands["broken_prompt_cmd"] = {
-            "output": "should not appear",
-            "prompt": ["{base_prompt.foo}>"],
-        }
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.default("broken_prompt_cmd")
-        self.assertEqual(len(captured.output), 1)
-        self.assertTrue(any("error formatting prompt" in msg and "broken_prompt_cmd" in msg for msg in captured.output))
-        writeline.assert_called_once_with("% Invalid input detected at '^' marker.")
-
-    def test_do_help_broken_prompt_command_hidden(self):
-        """`do_help` survives a broken prompt template (command hidden).
-
-        Pins #172: the `do_help` -> `_check_prompt` path had *no* guard at
-        all — a single broken prompt yaml crashed the session on `help`.
-        Now the broken command is silently omitted from the help listing.
-        """
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        # Direct injection -> list form per the #244 / D3 contract.
-        shell.commands["broken_prompt_cmd"] = {
-            "output": "x",
-            "prompt": ["{base_prompt.foo}>"],
-            "help": "never listed",
-        }
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.do_help("")
-        self.assertEqual(len(captured.output), 1)
-        help_text = writeline.call_args[0][0]
-        self.assertNotIn("broken_prompt_cmd", help_text)
-        self.assertIn("show clock", help_text)  # healthy commands still listed
-
-    def test_default_list_prompt_partial_breakage_still_matches(self):
-        """A broken candidate in a prompt list does not poison the rest.
-
-        Pins the per-candidate independent evaluation of `_check_prompt`
-        (#172 design improvement): previously one broken element raised
-        out of the `any()` generator and failed the whole match; now the
-        healthy element still matches and the command works.
-        """
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        writeline = set_attr(shell, "writeline", Mock())
-        shell.commands["partial_prompt_cmd"] = {
-            "output": "reached",
-            "prompt": ["{base_prompt.foo}>", "{base_prompt}>"],
-        }
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.default("partial_prompt_cmd")
-        self.assertEqual(len(captured.output), 1)  # the broken candidate, once
-        writeline.assert_called_once_with("reached")
-
-    def test_default_command_new_prompt(self):
-        """Test that the default method does nothing."""
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        # writeline guard only (stdout is None); this test asserts on prompt,
-        # not on the mock (return unused → bare set_attr).
-        set_attr(shell, "writeline", Mock())
-        shell.default("enable")
-        shell.prompt = "test#"
-
-    def test_default_command_exit(self):
-        """Test that the default method does nothing."""
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        self.assertTrue(shell.default("exit"))
-
-    def test_do_eof(self):
-        """Test that do_EOF returns True to exit cmdloop gracefully."""
-        self.arguments["is_running"].set()
-        shell = CMDShell(**self.arguments)
-        self.assertTrue(shell.do_EOF(""))
+        self.assertTrue(shell.dispatch("EOF").close)
 
 
 class HotReloadTest(TestCase):
@@ -915,7 +831,7 @@ class HotReloadTest(TestCase):
             os.environ.pop("SIMNOS_RELOAD_COMMANDS")
 
     def test_hot_reload_not_activated_doesnt_enter(self):
-        """Test that the if is not set  hot_reload method does nothing."""
+        """Test that precmd's hot-reload branch is skipped when SIMNOS_RELOAD_COMMANDS is unset."""
         os.environ.pop("SIMNOS_RELOAD_COMMANDS")
         shell = CMDShell(**self.arguments)
         mock_get_files_changed = set_attr(shell, "get_files_changed", Mock())
@@ -925,7 +841,8 @@ class HotReloadTest(TestCase):
     @patch("simnos.plugins.shell.cmd_shell.get_files_changed")
     def test_hot_reload_activated_does_enter(self, mock_get_files_changed):
         """Test that if there are no changed files, nothing happens."""
-        mock_get_files_changed.return_value = []
+        # #281: get_files_changed is now pure, returning (targets, new_snapshot).
+        mock_get_files_changed.return_value = ([], {})
         shell = CMDShell(**self.arguments)
         shell.precmd("show clock")
         mock_get_files_changed.assert_called_once()
@@ -939,13 +856,31 @@ class HotReloadTest(TestCase):
         and the commands are updated correctly.
         """
         changed_module = "simnos.plugins.nos.platforms_py.cisco_ios"
-        mock_get_files_changed.return_value = [changed_module.replace(".", "/") + ".py"]
+        # #281: get_files_changed is now pure, returning (targets, new_snapshot).
+        mock_get_files_changed.return_value = ([changed_module.replace(".", "/") + ".py"], {})
         shell = CMDShell(**self.arguments)
         shell.precmd("show clock")
         module = importlib.import_module(changed_module)
         mock_from_file.assert_called_once()
         mock_from_file.assert_called_once_with(module.__name__.replace(".", "/") + ".py")
-        assert all(key in shell.commands for key in module.commands)
+        # The rebuild kept serving the shell's own (synthetic-asset) commands —
+        # a handler module carries no command data to cross-check (#317 P-2/P-4).
+        assert "show clock" in shell.commands
+        assert "show version" in shell.commands
+
+    def _tmp_healthy_platform(self, tmp_path) -> str:
+        """A loadable tmp A3 dir whose reload proves 'the healthy file applied'."""
+        root = tmp_path / "healthy_platform"
+        cmds = root / "commands"
+        cmds.mkdir(parents=True)
+        (root / "platform.yaml").write_text(
+            'modes:\n  user:\n    prompt: "{{ base_prompt }}>"\ninitial_mode: user\n', encoding="utf-8"
+        )
+        cmds.joinpath("healthy.yaml").write_text(
+            "command: healthy\ntype: simnos\nmode: [user]\noutput: healthy.txt\n", encoding="utf-8"
+        )
+        cmds.joinpath("healthy.txt").write_text("ok\n", encoding="utf-8")
+        return str(root)
 
     def test_reload_commands_broken_file_logs_and_continues(self):
         """One broken file does not kill the session nor block the rest.
@@ -953,16 +888,19 @@ class HotReloadTest(TestCase):
         Pins the per-file lenient guard in `reload_commands` (#232): a
         half-written or malformed plugin file observed by hot reload used
         to raise out of `precmd` and crash the whole shell thread. Now the
-        broken file is logged and skipped while remaining files reload.
+        broken file is logged and skipped while remaining files reload —
+        proven by the healthy tmp platform's command landing in the shell.
         """
-        shell = CMDShell(**self.arguments)
-        set_attr(shell.nos, "from_file", Mock(side_effect=[ValueError("boom"), None]))
-        set_attr(shell.nos, "commands", {"healthy": {"output": "ok"}})
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.reload_commands(["broken.yaml", "healthy.yaml"])
-        self.assertEqual(len(captured.output), 1)
-        self.assertIn("broken.yaml", captured.output[0])
-        self.assertIn("healthy", shell.commands)
+        with tempfile_dir() as tmp_path:
+            shell = CMDShell(**self.arguments)
+            healthy = self._tmp_healthy_platform(tmp_path)
+            with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
+                # A `.yaml` file is not a loadable reload unit (`from_file` rejects
+                # the extension) — a stand-in for any per-file load failure.
+                shell.reload_commands(["broken.yaml", healthy])
+            self.assertEqual(len(captured.output), 1)
+            self.assertIn("broken.yaml", captured.output[0])
+            self.assertIn("healthy", shell.commands)
 
     def test_reload_commands_broken_file_last_still_applies_rest(self):
         """The per-file guard is order-independent: broken file last.
@@ -971,148 +909,108 @@ class HotReloadTest(TestCase):
         (broken first): the healthy file's commands are applied before the
         broken file raises, and the error is still logged.
         """
-        shell = CMDShell(**self.arguments)
-        set_attr(shell.nos, "from_file", Mock(side_effect=[None, ValueError("boom")]))
-        set_attr(shell.nos, "commands", {"healthy": {"output": "ok"}})
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.reload_commands(["healthy.yaml", "broken.yaml"])
-        self.assertEqual(len(captured.output), 1)
-        self.assertIn("broken.yaml", captured.output[0])
-        self.assertIn("healthy", shell.commands)
+        with tempfile_dir() as tmp_path:
+            shell = CMDShell(**self.arguments)
+            healthy = self._tmp_healthy_platform(tmp_path)
+            with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
+                shell.reload_commands([healthy, "broken.yaml"])
+            self.assertEqual(len(captured.output), 1)
+            self.assertIn("broken.yaml", captured.output[0])
+            self.assertIn("healthy", shell.commands)
 
-    def test_reload_commands_broken_py_plugin_does_not_leak_commands(self):
-        """A broken py plugin skipped by the guard never reaches the shell.
+    def test_reload_commands_broken_py_plugin_is_contained(self):
+        """A broken py module skipped by the guard never corrupts the shell.
 
-        Pins the #232 cross-review hole: `_from_module` used to commit
-        attrs/commands before the device-class validation, so a broken py
-        plugin polluted `nos.commands` even though the per-file guard
-        skipped it — and the next successful reload then leaked the broken
-        plugin's commands into the shell via `commands.update(nos.commands)`.
-        The broken asset raises the #241/D5 multiple-subclass ValueError;
-        like the pre-#241 DEVICE_NAME AttributeError it fires in the build
-        phase, before any commit, so the leak check is equivalent.
+        Pins the #232 cross-review hole shape on the P-4 surface: the broken
+        asset raises the #241/D5 multiple-subclass ValueError in
+        `_from_module`'s build phase, before any commit, so the running
+        shell keeps its platform and a following healthy reload still applies.
         """
-        shell = CMDShell(**self.arguments)
-        with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
-            shell.reload_commands(["tests/assets/broken_multi_device_module.py", "tests/assets/module.py"])
-        self.assertEqual(len(captured.output), 1)
-        self.assertNotIn("polluting command", shell.commands)  # broken plugin never leaks
-        self.assertIn("show version", shell.commands)  # healthy reload still applied
+        with tempfile_dir() as tmp_path:
+            shell = CMDShell(**self.arguments)
+            healthy = self._tmp_healthy_platform(tmp_path)
+            with self.assertLogs("simnos.plugins.shell.cmd_shell", level="ERROR") as captured:
+                shell.reload_commands(["tests/assets/broken_multi_device_module.py", healthy])
+            self.assertEqual(len(captured.output), 1)
+            self.assertIn("broken_multi_device_module.py", captured.output[0])
+            self.assertIn("healthy", shell.commands)  # healthy reload still applied
 
-    @staticmethod
-    def _atomic_write(path: str, content: str, suffix: str) -> None:
-        """Write `content` to `path` atomically (tempfile + `os.replace`).
 
-        `suffix` must be a non-watched `.bak`-based extension so neither
-        the tempfile nor an empty/partial target is ever visible to a
-        hot-reload watcher (#232).
-        """
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=suffix)
-        try:
-            file = os.fdopen(fd, "w", encoding="utf-8")
-        except BaseException:
-            # `fd` is only ours to close until fdopen takes ownership.
-            os.close(fd)
-            os.unlink(tmp)
-            raise
-        try:
-            with file:
-                file.write(content)
-            os.replace(tmp, path)
-        except BaseException:
-            os.unlink(tmp)
-            raise
+def _synthetic_reload_platform(watch_root) -> str:
+    """Build `<watch_root>/platforms/synth_reload/` (a minimal A3 dir) and return it.
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="Windows does not allow file movement on Github runners")
-    @pytest.mark.xdist_group("hot-reload-fs")
-    @simnos(platform="cisco_ios", return_instance=True)
-    def test_hot_reload_integration_yaml(self, net: SimNOS):
-        """
-        Test that the hot reload feature works correctly
+    Laid out under a `platforms/` segment so the changed-file rollup
+    (`resolve_reload_targets` against the patched package root) folds an edited
+    `commands/*.j2` to this platform dir. The `_default_` answers netmiko's
+    session-preparation commands (`terminal length 0` etc.), same as the
+    custom-platform e2e.
+    """
+    platform_dir = watch_root / "platforms" / "synth_reload"
+    cmds = platform_dir / "commands"
+    cmds.mkdir(parents=True)
+    platform_dir.joinpath("platform.yaml").write_text(
+        'modes:\n  user:\n    prompt: "{{ base_prompt }}>"\ninitial_mode: user\n', encoding="utf-8"
+    )
+    cmds.joinpath("show_version.yaml").write_text(
+        "command: show version\ntype: simnos\nmode: [user]\noutput_template: show_version.j2\n", encoding="utf-8"
+    )
+    cmds.joinpath("show_version.j2").write_text("SYNTH-BEFORE\n", encoding="utf-8")
+    cmds.joinpath("default.yaml").write_text(
+        "command: _default_\ntype: simnos\noutput: default.txt\n", encoding="utf-8"
+    )
+    cmds.joinpath("default.txt").write_text("% synth unknown\n", encoding="utf-8")
+    return str(platform_dir)
 
-        Both hot-reload integration tests mutate the same real
-        `simnos/plugins/nos/` tree that every reload-enabled server in
-        the worker process watches, so they are serialized onto one
-        worker via `xdist_group` and keep their backup copies on a
-        non-watched `.bak` extension (#232: a sibling worker observed
-        a mid-`copyfile` empty `.yaml` and crashed its shell thread).
-        """
-        original_filename = "simnos/plugins/nos/platforms_yaml/cisco_ios.yaml"
-        copy_filename = "simnos/plugins/nos/platforms_yaml/cisco_ios.yaml.bak"
-        test_commands = {
-            "test": {
-                "output": "test output",
-                "help": "test help",
-                "prompt": ["{base_prompt}>"],
+
+@pytest.mark.timeout(60)
+def test_hot_reload_integration_a3_edit(tmp_path, monkeypatch):
+    """An A3 `.j2` edit reaches a live SSH session through the hot-reload watcher.
+
+    Runs on a tmp synthetic platform registered for this test only. Until #317
+    P-2 this e2e edited the real cisco_ios py template (serialized via
+    `xdist_group`); its successor is the A3 `commands/show_version.j2`, which is
+    global state — editing the packaged copy would race sibling xdist workers
+    whose `load_platform_dir` cache first loads cisco_ios inside the edit
+    window. The tmp platform keeps the end-to-end chain (watcher poll -> rollup
+    -> `from_file(dir)` -> rebuild -> wire) with zero shared-tree mutation.
+    """
+    watch_root = tmp_path / "nos"
+    platform_dir = _synthetic_reload_platform(watch_root)
+    # Register like the custom-platform e2e (global registry via setitem, restored
+    # on teardown) + point the watcher's rollup root at the tmp tree.
+    monkeypatch.setitem(nos_plugins, "synth_reload", [platform_dir])
+    monkeypatch.setattr(
+        nos_registry, "available_platforms", tuple(sorted((*nos_registry.available_platforms, "synth_reload")))
+    )
+    monkeypatch.setattr(cmd_shell_module.nos_pkg, "__path__", [str(watch_root)])
+    monkeypatch.setenv("SIMNOS_RELOAD_COMMANDS", "1")
+
+    inventory = {
+        "hosts": {
+            "device": {
+                "username": "test",
+                "password": "test",
+                "port": EPHEMERAL_PORT,
+                "device_type": "synth_reload",
             }
         }
-
-        def change_file():
-            shutil.copyfile(original_filename, copy_filename)
-            with open(original_filename, encoding="utf-8") as file:
-                values = yaml.safe_load(file)
-            values["commands"].update(test_commands)
-            self._atomic_write(original_filename, yaml.dump(values), suffix=".yaml.bak")
-
-        def undo_change_file():
-            # Atomic restore: no window where the original is missing.
-            os.replace(copy_filename, original_filename)
-
-        device = list(net.hosts.values())
+    }
+    with SimNOS(inventory=inventory) as net:
+        host = net.hosts["device"]
         credentials = {
             "host": "localhost",
-            "username": device[0].username,
-            "password": device[0].password,
-            "port": device[0].port,
-            "device_type": "cisco_ios",
+            "username": host.username,
+            "password": host.password,
+            "port": host.port,
+            "device_type": "cisco_ios",  # netmiko driver; the synthetic prompt mirrors cisco_ios
         }
         with ConnectHandler(**credentials) as conn:
-            output = conn.send_command("test")
-            assert output == "% Invalid input detected at '^' marker."
-            change_file()
-            try:
-                output = conn.send_command("test")
-                assert output == "test output"
-            finally:
-                undo_change_file()
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="Windows does not allow file movement on Github runners")
-    @pytest.mark.xdist_group("hot-reload-fs")
-    @simnos(platform="cisco_ios", return_instance=True)
-    def test_hot_reload_integration_py_jinja(self, net: SimNOS):
-        """
-        Test that the hot reload feature works correctly
-
-        See `test_hot_reload_integration_yaml` for why both hot-reload
-        integration tests share an `xdist_group` and use `.bak` backups
-        (#232 cross-worker file race).
-        """
-        original_filename = "simnos/plugins/nos/platforms_py/templates/cisco_ios/show_version.j2"
-        copy_filename = "simnos/plugins/nos/platforms_py/templates/cisco_ios/show_version.j2.bak"
-
-        def change_file():
-            shutil.copyfile(original_filename, copy_filename)
-            self._atomic_write(original_filename, "test output", suffix=".j2.bak")
-
-        def undo_change_file():
-            # Atomic restore: no window where the original is missing.
-            os.replace(copy_filename, original_filename)
-
-        device = list(net.hosts.values())
-        credentials = {
-            "host": "localhost",
-            "username": device[0].username,
-            "password": device[0].password,
-            "port": device[0].port,
-            "device_type": "cisco_ios",
-        }
-        with ConnectHandler(**credentials) as conn:
-            conn.enable()
-            output = conn.send_command("show version")
-            assert output != "test output"
-            change_file()
-            try:
-                output = conn.send_command("show version")
-                assert output == "test output"
-            finally:
-                undo_change_file()
+            assert conn.send_command("show version") == "SYNTH-BEFORE"
+            target = os.path.join(platform_dir, "commands", "show_version.j2")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("SYNTH-AFTER\n")
+            # Nudge the mtime past the seeded baseline in case the edit lands
+            # within the filesystem's mtime resolution of the connect-time walk.
+            future = time.time() + 5
+            os.utime(target, (future, future))
+            assert conn.send_command("show version") == "SYNTH-AFTER"

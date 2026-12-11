@@ -1,0 +1,6 @@
+command: enable clipaging
+type: simnos
+help: enable paging
+mode:
+- user
+output: enable_clipaging.txt

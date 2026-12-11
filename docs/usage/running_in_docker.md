@@ -60,7 +60,7 @@ that is used to start SIMNOS inside a container:
 ```yaml
 default:
   server:
-    plugin: "ParamikoSshServer"
+    plugin: "AsyncSshServer"
     configuration:
       address: "0.0.0.0"
       timeout: 1
@@ -71,7 +71,7 @@ hosts:
     password: user
     port: [6001, 6002]
     replicas: 2
-    platform: cisco_ios
+    device_type: cisco_ios
 ```
 
 Adjust inventory settings before running the container or update inventory content

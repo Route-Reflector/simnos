@@ -1,0 +1,7 @@
+command: show clock
+type: simnos
+help: Display the system clock
+mode:
+- user
+- enable
+handler: make_show_clock

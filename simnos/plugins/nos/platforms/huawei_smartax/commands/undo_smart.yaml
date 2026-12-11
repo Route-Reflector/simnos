@@ -1,0 +1,6 @@
+command: undo smart
+type: simnos
+help: undo smart command
+mode:
+- user
+- enable

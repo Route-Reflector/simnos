@@ -7,11 +7,11 @@
     open an issue on the GitHub repository. Thanks! 🤗📖
 ## Commands
 
-### enable
+### administrator
 
 **Output:** None
 
-**Help:** enter enable mode
+**Help:** enter administrator mode
 
 **Prompt:**
 - yamaha>
@@ -25,6 +25,17 @@
 **Prompt:**
 - yamaha>
 - yamaha#
+
+### _default_
+
+**Output:**
+```
+Error: Invalid command name
+```
+
+**Help:** default output for unknown commands
+
+**Prompt:**
 
 ### show environment
 

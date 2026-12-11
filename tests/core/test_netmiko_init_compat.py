@@ -11,6 +11,7 @@ Verifies that:
 """
 
 import contextlib
+import dataclasses
 import sys
 import threading
 
@@ -19,28 +20,32 @@ import pytest
 
 from simnos import SimNOS
 from simnos.core.nos import Nos
+from simnos.core.resolved_command import ResolvedCommand, ResolvedOutput
 from simnos.plugins.nos import nos_plugins
+from simnos.plugins.shell.cmd_shell import build_resolved_platform
 from tests._platform_quirks import INIT_UNKNOWN_CMD_ALLOWED
 from tests.utils import (
     TEST_PASSWORD,
     TEST_USERNAME,
     build_inventory,
-    get_free_port,
+    build_synthetic_platform,
     get_platforms_from_md,
     get_py_platforms,
     netmiko_device,
+    unknown_command_marker,
 )
 
 HOSTNAME = "router"  # Inventory host key; also used as base_prompt in output formatting
 
 
-def _make_simnos(device_type, port):
-    """Create a SimNOS instance for a single device.
+def _make_simnos(device_type):
+    """Create a SimNOS instance for a single device on an ephemeral port (#271).
 
     `HOSTNAME` is kept as the host key because it doubles as the base_prompt
-    used in the output-formatting assertions below.
+    used in the output-formatting assertions below. The real bound port is read
+    back from `net.hosts[HOSTNAME].port` after `start()`.
     """
-    return SimNOS(inventory=build_inventory(device_type, host_key=HOSTNAME, port=port))
+    return SimNOS(inventory=build_inventory(device_type, host_key=HOSTNAME))
 
 
 def _device(device_type, port, **extra):
@@ -55,21 +60,26 @@ class TestNetmikoInitCompat:
     @pytest.mark.timeout(30)
     @pytest.mark.parametrize("device_type", get_platforms_from_md())
     def test_no_unknown_command_on_init(self, device_type, tmp_path):
-        """ConnectHandler init should not produce 'Unknown command'."""
+        """ConnectHandler init should not hit the platform's unknown-command answer.
+
+        Every command netmiko's `session_preparation()` sends on connect must be
+        defined, so the session log carries no `_default_` answer in the
+        platform's own wording (not just the built-in "Unknown command").
+        """
         if device_type in INIT_UNKNOWN_CMD_ALLOWED:
             pytest.skip(f"{device_type}: {INIT_UNKNOWN_CMD_ALLOWED[device_type].reason}")
 
-        port = get_free_port()
         log_file = tmp_path / f"session_{device_type}.log"
-        net = _make_simnos(device_type, port)
+        net = _make_simnos(device_type)
         try:
             net.start()
-            device = _device(device_type, port, session_log=str(log_file))
+            device = _device(device_type, net.hosts[HOSTNAME].port, session_log=str(log_file))
             with ConnectHandler(**device):
                 pass
             session_output = log_file.read_text()
-            assert "Unknown command" not in session_output, (
-                f"{device_type}: 'Unknown command' found in session log during init"
+            marker = unknown_command_marker(device_type)
+            assert marker not in session_output, (
+                f"{device_type}: unknown-command answer {marker!r} found in session log during init"
             )
         finally:
             net.stop()
@@ -78,11 +88,10 @@ class TestNetmikoInitCompat:
     @pytest.mark.parametrize("device_type", get_platforms_from_md())
     def test_unknown_command_graceful(self, device_type):
         """Unknown commands should not crash the shell."""
-        port = get_free_port()
-        net = _make_simnos(device_type, port)
+        net = _make_simnos(device_type)
         try:
             net.start()
-            device = _device(device_type, port)
+            device = _device(device_type, net.hosts[HOSTNAME].port)
             with ConnectHandler(**device) as conn:
                 output = conn.send_command(
                     "this_command_does_not_exist_12345",
@@ -97,51 +106,53 @@ class TestNetmikoInitCompat:
 
 
 def _get_test_command(device_type: str) -> tuple[str, str] | None:
-    """Pick one command from the Nos-loaded definition for testing.
+    """Pick a testable command from the platform's resolved A3 commands.
 
     Selection priority:
-    1. First non-empty string output without curly braces
-    2. First non-empty string output with curly braces (fallback)
+    1. First non-empty literal output without curly braces
+    2. First non-empty literal output with curly braces (fallback)
 
     Outputs with curly braces are deprioritized because they may contain
-    format placeholders ({base_prompt}) or platform-specific markers
-    ({master:0} on Juniper) that interfere with netmiko prompt detection.
+    platform-specific markers ({master:0} on Juniper) that interfere with
+    netmiko prompt detection; the no-brace path also makes the caller's
+    `.format(base_prompt=...)` a no-op on the literal text.
 
-    Excludes: special commands (_default_ etc.), alias, new_prompt,
-    exit flag, callable output, and prompt-mode-changing commands.
+    Excludes: special commands (_default_ etc.), handler/template output,
+    exit / transition commands, and commands outside the initial mode.
     """
     if device_type not in nos_plugins:
         return None
 
     nos = Nos(filename=nos_plugins[device_type])
+    platform = nos.resolved_platform
+    assert platform is not None, f"{device_type}: no A3 platform data (#317 P-4)"
+    initial = platform.initial_mode
     fallback = None
 
-    for cmd_name, cmd_data in nos.commands.items():
+    for cmd_name, rc in platform.commands.items():
         if cmd_name.startswith("_") and cmd_name.endswith("_"):
             continue
         if cmd_name in ("enable", "exit", "quit", "logout", "ex"):
             continue
-        if "alias" in cmd_data or "new_prompt" in cmd_data:
+        # Skip anything that changes mode or waits for input at the initial
+        # prompt — a plain send_command probe would desync or hang. This mirrors
+        # the `get_host_commands` sweep filter (tests/utils.py) exactly:
+        # `transitions` is the mode-conditional successor to new_mode/exit (#317
+        # P-1), and a `challenge:` command (#338) blocks on its password
+        # sub-prompt (e.g. alcatel_sros `enable-admin` in user mode, whose
+        # literal `output` is only the non-firing-mode response, not a probe).
+        if rc.new_mode or rc.exit or rc.transitions or rc.challenge:
             continue
-        if cmd_data.get("exit"):
+        if rc.output.kind != "literal" or not rc.output.text or not rc.output.text.strip():
             continue
-
-        output = cmd_data.get("output")
-        if not isinstance(output, str) or not output.strip():
+        # Valid in the initial mode? (empty mode set = valid in every mode.)
+        if rc.modes and initial not in rc.modes:
             continue
-
-        prompt = cmd_data.get("prompt")
-        if prompt is None:
-            continue
-        prompts = [prompt] if isinstance(prompt, str) else prompt
-        if nos.initial_prompt not in prompts:
-            continue
-
-        # Prefer output without curly braces
-        if "{" not in output:
-            return (cmd_name, output)
+        text = rc.output.text
+        if "{" not in text:
+            return (cmd_name, text)
         if fallback is None:
-            fallback = (cmd_name, output)
+            fallback = (cmd_name, text)
 
     return fallback
 
@@ -174,68 +185,73 @@ def _get_callable_test_commands(
 def _classify_callable_commands(
     nos: Nos, device_type: str, base_prompt: str
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Classify callable commands into the (initial, enable) sweep phases.
+    """Classify the merged view's handler commands into the (initial, enable) sweep phases.
 
-    Returns two lists of (cmd, expected): commands runnable at the
-    initial prompt and commands requiring enable mode. Eligible =
-    callable output that returns a str — dict-returning mode/exit
-    callables are unit-test scope at ANY prompt (config included) —
-    and is not in TIME_DEPENDENT_COMMANDS.
+    Returns two lists of (cmd, expected): commands runnable at the initial
+    prompt and commands requiring enable mode. Since #317 P-2 the dynamic
+    commands are the merged `ResolvedPlatform`'s ``kind == "handler"`` entries
+    (A3 ``handler:`` refs and custom legacy-dict callables both normalize
+    there), and handlers are output-only (`str | None`) — a command that also
+    carries a transition (`new_mode` / `exit` / `transitions`) is skipped like
+    the static sweep does (the flat sweep cannot run it safely).
 
-    A *str-returning* callable matching neither the initial nor the
-    enable prompt (e.g. config-mode-only) raises AssertionError instead
-    of being silently dropped: extend the sweep (config phase) or add a
-    dedicated exclusion set — do not reuse TIME_DEPENDENT_COMMANDS for
-    non-time reasons.
+    A handler command valid in neither user nor enable mode (e.g.
+    config-mode-only) raises AssertionError instead of being silently
+    dropped: extend the sweep (config phase) or add a dedicated exclusion
+    set — do not reuse TIME_DEPENDENT_COMMANDS for non-time reasons.
 
-    The expected value is computed by invoking the callable with the
-    same 4-arg contract as `cmd_shell.default` (device, base_prompt=,
-    current_prompt=, command=) and taken **verbatim** — the shell does
-    not apply `.format(base_prompt=...)` to callable output (#241 /
-    D-b: handlers receive base_prompt and format themselves), so the
-    oracle must not either. Alias entries have no `output` key of their
-    own, so they are skipped here; the alias target entry is swept
-    independently.
+    The expected value is computed by invoking the handler with the same
+    contract as `CMDShell._invoke_handler` and taken **verbatim** — the shell
+    does not apply `.format(base_prompt=...)` to handler output (#241 / D-b:
+    handlers receive base_prompt and format themselves), so the oracle must
+    not either. A None return has no content to verify and is skipped.
 
-    Note: classification itself invokes the callables (probe + expected),
-    so a state-mutating callable would advance device state here before
-    the e2e session runs — fine today (all make_* are read-only), but a
+    Note: classification itself invokes the handlers (expected), so a
+    state-mutating handler would advance device state here before the e2e
+    session runs — fine today (all make_* are read-only), but a
     sweep-eligibility redesign is needed if that ever changes.
     """
-    initial_prompt = nos.initial_prompt.format(base_prompt=base_prompt)
-    enable_prompt = (nos.enable_prompt or "").format(base_prompt=base_prompt)
+    merged = build_resolved_platform(nos, {})
+    prompt_of = {name: mode.render_prompt(base_prompt) for name, mode in merged.modes.items()}
 
     initial_cmds: list[tuple[str, str]] = []
     enable_cmds: list[tuple[str, str]] = []
     unclassified: list[str] = []
-    for cmd_name, cmd_data in nos.commands.items():
-        output = cmd_data.get("output")
-        if not callable(output) or (device_type, cmd_name) in TIME_DEPENDENT_COMMANDS:
+    for cmd_name, rc in merged.commands.items():
+        out = rc.output
+        if out.kind != "handler" or out.handler is None or (device_type, cmd_name) in TIME_DEPENDENT_COMMANDS:
             continue
-        prompts = cmd_data.get("prompt")
-        prompts = [prompts] if isinstance(prompts, str) else (prompts or [])
-        formatted = [p.format(base_prompt=base_prompt) for p in prompts]
-        if initial_prompt in formatted:
-            current_prompt, bucket = initial_prompt, initial_cmds
-        elif enable_prompt and enable_prompt in formatted:
-            current_prompt, bucket = enable_prompt, enable_cmds
+        if rc.new_mode or rc.exit or rc.transitions:
+            continue  # transition commands are unit/parity-test scope (a flat sweep cannot run them)
+        # Empty `modes` = valid in every mode; sweep it from the initial prompt.
+        if not rc.modes or "user" in rc.modes:
+            current_mode, bucket = "user", initial_cmds
+        elif "enable" in rc.modes:
+            current_mode, bucket = "enable", enable_cmds
         else:
-            # Outside the sweep phases. Probe with the command's own
-            # declared prompt to apply the eligibility contract: a dict
-            # return means mode/exit logic (unit-test scope at any
-            # prompt); only a str return here is real e2e coverage loss.
-            probe_prompt = formatted[0] if formatted else initial_prompt
-            probe = output(nos.device, base_prompt=base_prompt, current_prompt=probe_prompt, command=cmd_name)
-            if isinstance(probe, str):
-                unclassified.append(cmd_name)
+            unclassified.append(cmd_name)
             continue
-        expected = output(nos.device, base_prompt=base_prompt, current_prompt=current_prompt, command=cmd_name)
-        if not isinstance(expected, str):
-            continue  # dict-returning mode/exit callables -> unit tests cover these
+        expected = out.handler(
+            nos.device,
+            base_prompt=base_prompt,
+            current_mode=current_mode,
+            current_prompt=prompt_of.get(current_mode, ""),
+            command=cmd_name,
+        )
+        if expected is None:
+            continue  # a None return writes nothing -> no content to verify
+        # Anything else non-str is a broken str|None contract (#317 P-2) — fail
+        # here rather than silently dropping it as "nothing to verify", which
+        # would let a contract-violating handler shrink the sweep unnoticed
+        # (1st round codex#1).
+        assert isinstance(expected, str), (
+            f"{device_type}: handler command {cmd_name!r} returned {type(expected).__name__} "
+            "(contract is str | None) — fix the handler, do not exclude it here"
+        )
         bucket.append((cmd_name, expected))
 
     assert not unclassified, (
-        f"{device_type}: str-returning callable commands outside the initial/enable "
+        f"{device_type}: handler commands outside the initial/enable "
         f"sweep phases: {unclassified}. Extend the sweep (e.g. config phase) or add a "
         f"dedicated exclusion set with a reason — do not reuse TIME_DEPENDENT_COMMANDS."
     )
@@ -265,12 +281,10 @@ class TestSendCommandResponse:
 
         cmd, expected_raw = result
         expected = expected_raw.format(base_prompt=HOSTNAME)
-        port = get_free_port()
-
-        net = _make_simnos(device_type, port)
+        net = _make_simnos(device_type)
         try:
             net.start()
-            device = _device(device_type, port)
+            device = _device(device_type, net.hosts[HOSTNAME].port)
             with ConnectHandler(**device) as conn:
                 output = conn.send_command(cmd, read_timeout=15)
                 assert isinstance(output, str)
@@ -302,16 +316,23 @@ class TestSendCommandResponse:
         handshake race on slow CI runners).
         """
         initial_cmds, enable_cmds = _get_callable_test_commands(device_type)
-        assert initial_cmds or enable_cmds, (
-            f"No eligible callable command found for {device_type}. "
-            "Every py platform must expose at least one str-returning callable."
-        )
+        if not (initial_cmds or enable_cmds):
+            # Legitimate since #317 P-2 for platforms whose only dynamic
+            # commands are time-dependent (cisco/arista `show clock`): the
+            # formerly-callable statics are A3 data now, swept by the static
+            # tests. Guard the skip on an explicit denylist entry so an
+            # accidental full coverage shrink (helper regression dropping every
+            # handler) still fails instead of skipping.
+            assert any(platform == device_type for platform, _cmd in TIME_DEPENDENT_COMMANDS), (
+                f"No eligible handler command found for {device_type} and none are "
+                "time-dependent-excluded — the sweep lost its dynamic coverage."
+            )
+            pytest.skip(f"{device_type}: all dynamic outputs are time-dependent (format pinned by unit tests)")
 
-        port = get_free_port()
-        net = _make_simnos(device_type, port)
+        net = _make_simnos(device_type)
         try:
             net.start()
-            device = _device(device_type, port)
+            device = _device(device_type, net.hosts[HOSTNAME].port)
             with ConnectHandler(**device) as conn:
 
                 def check(cmds: list[tuple[str, str]], phase: str) -> None:
@@ -343,91 +364,112 @@ class TestClassifyCallableCommands:
     """
 
     @staticmethod
-    def _synthetic_nos(commands: dict) -> Nos:
-        """Build a minimal Nos with the standard 3-mode prompt set."""
-        return Nos(
-            dict_args={
-                "name": "synth",
-                "initial_prompt": "{base_prompt}>",
-                "enable_prompt": "{base_prompt}#",
-                "config_prompt": "{base_prompt}(config)#",
-                "commands": commands,
+    def _synthetic_nos(commands: dict[str, "ResolvedCommand"]) -> Nos:
+        """Build a minimal Nos over an in-memory 3-mode `ResolvedPlatform`.
+
+        Successor of the removed `dict_args` vehicle (#317 P-4): the handler
+        commands are constructed natively, the same shape the A3 loader + merge
+        bind produces.
+        """
+        platform = build_synthetic_platform(
+            {
+                "user": "{{ base_prompt }}>",
+                "enable": "{{ base_prompt }}#",
+                "config": "{{ base_prompt }}(config)#",
             }
+        )
+        nos = Nos(name="synth")
+        nos.resolved_platform = dataclasses.replace(platform, commands=commands)
+        return nos
+
+    @staticmethod
+    def _handler_cmd(name: str, handler, *, modes: tuple[str, ...], new_mode: str | None = None) -> "ResolvedCommand":
+        """One bound-handler `ResolvedCommand` (the post-merge dispatch shape)."""
+        return ResolvedCommand(
+            name=name,
+            modes=frozenset(modes),
+            new_mode=new_mode,
+            output=ResolvedOutput(kind="handler", handler=handler),
+            variants=(),
+            help="",
+            exit=False,
+            type="custom",
         )
 
-    def test_config_only_str_callable_fails_loudly(self):
-        """A str-returning callable outside the sweep phases is coverage loss."""
-        nos = self._synthetic_nos(
-            {
-                "weird": {
-                    "output": lambda device, **kwargs: "static",
-                    "help": "config-only str callable",
-                    "prompt": "{base_prompt}(config)#",
-                }
-            }
-        )
+    def test_config_only_handler_fails_loudly(self):
+        """A handler command outside the sweep phases is coverage loss."""
+        weird = self._handler_cmd("weird", lambda device, **kwargs: "static", modes=("config",))
+        nos = self._synthetic_nos({"weird": weird})
         with pytest.raises(AssertionError, match=r"outside the initial/enable\s+sweep phases: \['weird'\]"):
             _classify_callable_commands(nos, "synth", HOSTNAME)
 
-    def test_config_only_dict_callable_is_unit_scope(self):
-        """Dict-returning mode callables are excluded at ANY prompt, no fail."""
-        nos = self._synthetic_nos(
-            {
-                "modey": {
-                    "output": lambda device, **kwargs: {"exit": True},
-                    "help": "config-only dict callable",
-                    "prompt": "{base_prompt}(config)#",
-                }
-            }
+    def test_transition_handler_command_is_unit_scope(self):
+        """A handler command carrying a static transition is excluded, no fail.
+
+        Transitions are static authoring data since #317 P-2 (handlers are
+        output-only); a flat sweep cannot run a mode-changing command, so it is
+        skipped like the static sweep skips `new_mode` commands.
+        """
+        modey = self._handler_cmd("modey", lambda device, **kwargs: "", modes=("user",), new_mode="enable")
+        initial_cmds, enable_cmds = _classify_callable_commands(
+            self._synthetic_nos({"modey": modey}), "synth", HOSTNAME
         )
-        initial_cmds, enable_cmds = _classify_callable_commands(nos, "synth", HOSTNAME)
         assert initial_cmds == []
         assert enable_cmds == []
 
+    def test_none_returning_handler_is_skipped(self):
+        """A None-returning handler writes nothing — no content to verify, no fail."""
+        silent = self._handler_cmd("silent", lambda device, **kwargs: None, modes=("user",))
+        initial_cmds, enable_cmds = _classify_callable_commands(
+            self._synthetic_nos({"silent": silent}), "synth", HOSTNAME
+        )
+        assert initial_cmds == []
+        assert enable_cmds == []
+
+    def test_contract_breaking_handler_fails_loudly(self):
+        """A non-str|None return fails classification instead of shrinking the sweep.
+
+        Only None means "no content to verify"; a dict/list return is a broken
+        #317 P-2 handler contract, and silently dropping it would let a
+        contract-violating handler disappear from the e2e sweep (and, combined
+        with the denylist skip, potentially the whole platform) unnoticed
+        (1st round codex#1).
+        """
+        broken = self._handler_cmd("broken", lambda device, **kwargs: {"output": "x"}, modes=("user",))
+        nos = self._synthetic_nos({"broken": broken})
+        with pytest.raises(AssertionError, match=r"returned dict \(contract is str \| None\)"):
+            _classify_callable_commands(nos, "synth", HOSTNAME)
+
     def test_denylist_is_platform_qualified(self):
         """Another platform's deterministic 'show clock' stays in the sweep."""
-        nos = self._synthetic_nos(
-            {
-                "show clock": {
-                    "output": lambda device, **kwargs: "deterministic",
-                    "help": "deterministic clock on a synthetic platform",
-                    "prompt": "{base_prompt}>",
-                }
-            }
+        clock = self._handler_cmd("show clock", lambda device, **kwargs: "deterministic", modes=("user",))
+        initial_cmds, enable_cmds = _classify_callable_commands(
+            self._synthetic_nos({"show clock": clock}), "synth", HOSTNAME
         )
-        initial_cmds, enable_cmds = _classify_callable_commands(nos, "synth", HOSTNAME)
         assert initial_cmds == [("show clock", "deterministic")]
         assert enable_cmds == []
 
     def test_bucketing_and_expected_verbatim(self):
-        """initial / enable / dual-prompt (-> initial) bucketing + verbatim oracle.
+        """initial / enable / dual-mode (-> initial) bucketing + verbatim oracle.
 
         The `{base_prompt}` placeholder in 'enable only' stays **unsubstituted**
-        in the expected value: the shell does not format callable output
+        in the expected value: the shell does not format handler output
         (#241 / D-b), so the sweep oracle must take the return verbatim —
         this pin replaces the pre-#241 one that expected the `.format` step.
         """
         nos = self._synthetic_nos(
             {
-                "init only": {
-                    "output": lambda device, **kwargs: "from init",
-                    "help": "initial-prompt only",
-                    "prompt": "{base_prompt}>",
-                },
-                "enable only": {
-                    "output": lambda device, **kwargs: "hostname {base_prompt}",
-                    "help": "enable-prompt only, with literal placeholder",
-                    "prompt": "{base_prompt}#",
-                },
-                "dual prompt": {
-                    "output": lambda device, **kwargs: "from dual",
-                    "help": "both prompts -> initial bucket wins",
-                    "prompt": ["{base_prompt}#", "{base_prompt}>"],
-                },
+                "init only": self._handler_cmd("init only", lambda device, **kwargs: "from init", modes=("user",)),
+                "enable only": self._handler_cmd(
+                    "enable only", lambda device, **kwargs: "hostname {base_prompt}", modes=("enable",)
+                ),
+                "dual mode": self._handler_cmd(
+                    "dual mode", lambda device, **kwargs: "from dual", modes=("user", "enable")
+                ),
             }
         )
         initial_cmds, enable_cmds = _classify_callable_commands(nos, "synth", HOSTNAME)
-        assert initial_cmds == [("init only", "from init"), ("dual prompt", "from dual")]
+        assert initial_cmds == [("init only", "from init"), ("dual mode", "from dual")]
         assert enable_cmds == [("enable only", "hostname {base_prompt}")]
 
 
@@ -443,12 +485,11 @@ class TestShutdownEOF:
 
     @pytest.mark.timeout(30)
     def test_shell_exits_cleanly_on_server_stop(self):
-        """Shell should exit via do_EOF when server stops, no thread leaks."""
-        port = get_free_port()
-        net = _make_simnos("cisco_ios", port)
+        """Shell should exit on EOF (dispatch close branch) when server stops, no thread leaks."""
+        net = _make_simnos("cisco_ios")
         try:
             net.start()
-            device = _device("cisco_ios", port)
+            device = _device("cisco_ios", net.hosts[HOSTNAME].port)
             with ConnectHandler(**device):
                 pass
         finally:
@@ -461,11 +502,10 @@ class TestShutdownEOF:
     @pytest.mark.timeout(30)
     def test_server_stop_while_connected(self):
         """Server stop during active connection should not hang."""
-        port = get_free_port()
-        net = _make_simnos("cisco_ios", port)
+        net = _make_simnos("cisco_ios")
         net.start()
         try:
-            device = _device("cisco_ios", port)
+            device = _device("cisco_ios", net.hosts[HOSTNAME].port)
             conn = ConnectHandler(**device)
             # Stop server while connection is still open
             net.stop()

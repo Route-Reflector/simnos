@@ -22,33 +22,33 @@ class Quirk:
     last_reviewed: str  # "YYYY-MM-DD"
 
 
-# Platforms where netmiko's session_preparation() emits "Unknown command"
-# during init because of a missing command definition. Fix individually.
+# Platforms where netmiko's session_preparation() hits the platform's
+# unknown-command answer during init. Missing command definitions are fixed in
+# platform data; an entry stays only when the error is what the real device
+# answers too.
 INIT_UNKNOWN_CMD_ALLOWED: dict[str, Quirk] = {
-    "aruba_os": Quirk("no paging command", None, "2026-06-08"),
-    "brocade_fastiron": Quirk("enable (repeated)", None, "2026-06-08"),
-    "dlink_ds": Quirk("disable clipaging", None, "2026-06-08"),
-    "huawei_smartax": Quirk("enable password", "#70", "2026-06-08"),
-    "ruckus_fastiron": Quirk("enable (repeated), skip-page-display", None, "2026-06-08"),
-    "vyatta_vyos": Quirk("set terminal width 512", None, "2026-06-08"),
+    # netmiko's HuaweiSmartAXSSH.enable() uses pattern="" and so always sends
+    # the secret after `enable`. Real SmartAX enters `#` without a password, so
+    # the device rejects that stray line as well — faithful, not a data gap.
+    "huawei_smartax": Quirk("secret sent after a password-less enable", "#70", "2026-09-25"),
+    # netmiko's RuckusFastironBase.enable() resends `enable` (up to 3 times)
+    # until it sees a password prompt or "No password has been assigned". The
+    # shipped `enable` models no enable password and enters `#` silently, so
+    # the resends hit the unknown-command answer. Adding a password challenge
+    # would fail every connect made without `secret`; fixing it needs the real
+    # no-password wording from a device capture.
+    "brocade_fastiron": Quirk("enable resent until a password prompt appears", None, "2026-09-25"),
+    "ruckus_fastiron": Quirk("enable resent until a password prompt appears", None, "2026-09-25"),
 }
 
-# Platforms where enable()/config_mode() cannot be exercised because they need
-# a secret or sudo. Their initial (show) commands are still tested.
-SKIP_ENABLE: dict[str, Quirk] = {
-    "alcatel_sros": Quirk("requires enable-admin with secret", None, "2026-06-08"),
-    "cisco_apic": Quirk("Linux-based, requires sudo -s for enable", None, "2026-06-08"),
-    "edgecore": Quirk("Linux-based (SONiC), requires sudo -s for enable", None, "2026-06-08"),
-    "ericsson_ipos": Quirk("requires administrator with secret", None, "2026-06-08"),
-    "linux": Quirk("Linux-based, requires sudo -s for enable", None, "2026-06-08"),
-    "yamaha": Quirk("requires enable with secret", None, "2026-06-08"),
-}
+# Platforms where enable()/config_mode() need an interactive secret or sudo
+# password. As of #338 (challenge mechanism, Phase 2) all such platforms model
+# the sub-prompt as A3 `challenge:` data and netmiko's enable() drives it, so
+# this quirk is now empty — the enable/config sweep runs for every platform.
+SKIP_ENABLE: dict[str, Quirk] = {}
 
 # Python-plugin platforms whose "all commands" sweep is xfailed.
-XFAIL_PY_ALL_COMMANDS: dict[str, Quirk] = {
-    "huawei_smartax": Quirk(
-        "callable commands (return/disable) dynamically change the prompt, causing netmiko ReadTimeout",
-        None,
-        "2026-06-08",
-    ),
-}
+# huawei_smartax was xfailed here until #115 (then via a `changes_prompt`
+# marker); since #317 P-2 its transitions are static A3 data (`new_mode` /
+# `exit`), which the sweep skips natively. No platform is currently quirked.
+XFAIL_PY_ALL_COMMANDS: dict[str, Quirk] = {}

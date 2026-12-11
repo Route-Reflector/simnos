@@ -7,14 +7,16 @@
     open an issue on the GitHub repository. Thanks! 🤗📖
 ## Commands
 
-### enable
+### _default_
 
-**Output:** None
+**Output:**
+```
+% Invalid input detected
+```
 
-**Help:** enter enable mode
+**Help:** default output for unknown commands
 
 **Prompt:**
-- cisco_apic$
 
 ### fabric show vlan extended
 
@@ -51,7 +53,6 @@ apic1# fabric 203 show vlan extended
       Generators:source-tg-epg                                                   
  14   infra:default                    vxlan-16777209,  Eth1/1, Eth1/48          
                                        vlan-3914
-
 ```
 
 **Help:** execute the command "fabric show vlan extended"
@@ -60,14 +61,20 @@ apic1# fabric 203 show vlan extended
 - cisco_apic$
 - cisco_apic#
 
-### _default_
+### sudo -s
 
-**Output:**
-```
-% Invalid input detected
-```
+**Output:** None
 
-**Help:** default output for unknown commands
+**Help:** run a shell as root
+
+**Prompt:**
+- cisco_apic$
+
+### terminal length 0
+
+**Output:** None
+
+**Help:** disable paging (sent by netmiko on connect)
 
 **Prompt:**
 - cisco_apic$

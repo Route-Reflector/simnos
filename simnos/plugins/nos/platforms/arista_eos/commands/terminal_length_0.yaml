@@ -1,0 +1,8 @@
+command: terminal length 0
+type: simnos
+disables_paging: true
+help: It disables the pagination
+mode:
+- user
+- enable
+output: terminal_length_0.txt

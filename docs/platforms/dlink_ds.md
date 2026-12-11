@@ -7,6 +7,37 @@
     open an issue on the GitHub repository. Thanks! 🤗📖
 ## Commands
 
+### _default_
+
+**Output:**
+```
+Available commands:
+..                  ?                   cable_diag          clear
+config              create              delete              dir
+disable             download            drv                 enable
+login               logout              ping                reboot
+reconfig            reset               save                show
+telnet              upload
+```
+
+**Help:** default output for unknown commands
+
+**Prompt:**
+
+### disable clipaging
+
+**Output:**
+```
+Command: disable clipaging
+
+Success.
+```
+
+**Help:** disable paging
+
+**Prompt:**
+- dlink_ds#
+
 ### enable
 
 **Output:** None
@@ -20,11 +51,12 @@
 
 **Output:**
 ```
-Command: disable clipaging
-Success.
+Command: enable clipaging
+
+Success.
 ```
 
-**Help:** enters the mmi mode (machine-machine interface)
+**Help:** enable paging
 
 **Prompt:**
 - dlink_ds#

@@ -43,12 +43,12 @@ hosts:
   R1:
     username: admin
     password: admin
-    platform: cisco_ios
+    device_type: cisco_ios
     port: 6000
   R2:
     username: admin
     password: admin
-    platform: huawei_smartax
+    device_type: huawei_smartax
     port: 6001
 ```
 
@@ -92,7 +92,7 @@ And here are some commands :computer: you can try:
 SIMNOS comes with a CLI tool that allows you to start the simulation from the
 command line. You can try a predefined example by running:
 ```bash
-simnos
+simnos up
 ```
 
 In this case 3 devices will be created:
@@ -102,7 +102,7 @@ In this case 3 devices will be created:
 
 You can also specify the inventory file to use:
 ```bash
-simnos --inventory inventory.yaml
+simnos up --inventory inventory.yaml
 ```
 
 ## Acknowledgements

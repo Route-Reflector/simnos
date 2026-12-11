@@ -1,0 +1,7 @@
+command: show version
+type: simnos
+help: Software and hardware versions
+mode:
+- user
+- enable
+output: show_version.txt

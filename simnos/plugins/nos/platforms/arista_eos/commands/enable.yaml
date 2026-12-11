@@ -1,0 +1,6 @@
+command: enable
+type: simnos
+help: Enable commands for a specified privilege level
+mode:
+- user
+new_mode: enable

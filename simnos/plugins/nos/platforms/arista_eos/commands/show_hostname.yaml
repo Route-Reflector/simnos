@@ -1,0 +1,6 @@
+command: show hostname
+type: simnos
+help: Show the system hostname
+mode:
+- enable
+output_template: show_hostname.j2
