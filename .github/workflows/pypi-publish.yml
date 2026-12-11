@@ -1,5 +1,20 @@
 ---
-name: PyPI Publish
+# Release pipeline: publishes the package to PyPI and the image to GHCR.
+#
+# Both publish jobs wait for the Docker scan *and* the package build (#399).
+# If either fails, nothing is published anywhere, so the tag can be moved to
+# a fixed commit and the same version released again. Before #399 PyPI and
+# Docker were separate workflows: v3.0.0 reached PyPI while its Docker scan
+# failed, and the re-release had to become v3.0.1 because PyPI never reuses a
+# version.
+#
+# If a publish job fails after the gates passed (e.g. a registry outage), use
+# "Re-run failed jobs" on this run: the job that already published is not run
+# again. See docs/development/github_actions.md.
+#
+# The file keeps its historical name because the PyPI trusted publisher is
+# registered against `pypi-publish.yml` + the `release` environment.
+name: Release
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -10,13 +25,21 @@ on:
 permissions:
   contents: read
 
+env:
+  REGISTRY: ghcr.io
+
 jobs:
-  # G7 / #222: removed the duplicate `test` job. main.yml runs lint + pytest on
-  # every tag push (via `push.tags: ["v*"]`), so the tag-pushed `release:
-  # published` trigger here arrives after main.yml has already verified the
-  # commit. Releasing without re-running the same checks avoids ~3-4 minutes
-  # of duplicate CI per release and keeps lint coverage (incl. yamllint) on
-  # the main.yml SSoT instead of partial copies here.
+  # G7 / #222: no duplicate `test` job. main.yml runs lint + pytest (and the
+  # Docker scan) on every tag push (via `push.tags: ["v*"]`), so the
+  # tag-pushed `release: published` trigger here arrives after main.yml has
+  # already verified the commit. The scan is repeated below on purpose: the
+  # vulnerability DB may have changed since, and it is the release gate.
+  scan:
+    permissions:
+      contents: read
+      security-events: write
+    uses: "./.github/workflows/docker-scan.yml"
+
   build:
     runs-on: "ubuntu-latest"
     steps:
@@ -38,6 +61,7 @@ jobs:
   publish:
     runs-on: "ubuntu-latest"
     needs:
+      - "scan"
       - "build"
     environment:
       name: "release"
@@ -52,3 +76,56 @@ jobs:
           path: "dist/"
       - name: "Publish to PyPI"
         uses: "pypa/gh-action-pypi-publish@release/v1"
+
+  docker-publish:
+    runs-on: "ubuntu-latest"
+    needs:
+      - "scan"
+      - "build"
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: "Check out repository code"
+        uses: "actions/checkout@v7"
+        with:
+          # metadata-action@v6 needs full history + tags so semver pattern
+          # extraction works on manual re-runs as well.
+          fetch-depth: 0
+          fetch-tags: true
+      - name: "Lowercase image name"
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: "Set up QEMU"
+        uses: "docker/setup-qemu-action@v4"
+      - name: "Setup Docker Buildx"
+        uses: "docker/setup-buildx-action@v4"
+      - name: "Login to GHCR"
+        uses: "docker/login-action@v4"
+        with:
+          registry: "${{ env.REGISTRY }}"
+          username: "${{ github.actor }}"
+          password: "${{ secrets.GITHUB_TOKEN }}"
+      - name: "Extract metadata"
+        id: "meta"
+        uses: "docker/metadata-action@v6"
+        with:
+          images: "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+      - name: "Build and push"
+        uses: "docker/build-push-action@v7"
+        with:
+          context: "."
+          file: "./docker/Dockerfile"
+          push: true
+          platforms: "linux/amd64,linux/arm64"
+          tags: "${{ steps.meta.outputs.tags }}"
+          labels: "${{ steps.meta.outputs.labels }}"
+          cache-from: |
+            type=gha,scope=docker-scan
+            type=gha,scope=docker-publish
+          cache-to: "type=gha,mode=max,scope=docker-publish"

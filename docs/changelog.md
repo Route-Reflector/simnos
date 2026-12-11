@@ -3,6 +3,12 @@
 All notable changes to SIMNOS are documented here.
 For full details, see the [GitHub Releases](https://github.com/Route-Reflector/simnos/releases).
 
+## Unreleased
+
+**Tooling**
+
+- Scan the runtime Docker image with Trivy in CI (#399). A reusable `docker-scan.yml` now runs on every pull request, push and tag and on the weekly schedule, not only at release time. The release workflow (`pypi-publish.yml`, now named **Release**, which also absorbs the former `docker-publish.yml`) publishes to PyPI and GHCR only after both the Docker scan and the package build pass, so a scan failure no longer leaves a version half-published and forces a version bump as it did for v3.0.0 → v3.0.1. The release procedure, including how to recover from a failed release, is documented in the GitHub Actions development page
+
 ## v3.0.1 - 2026-12-11
 
 **Bug Fixes**

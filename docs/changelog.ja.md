@@ -3,6 +3,12 @@
 SIMNOS の主要な変更点をここに記録します。
 詳細は [GitHub Releases](https://github.com/Route-Reflector/simnos/releases) を参照してください。
 
+## Unreleased
+
+**ツール**
+
+- 実行用 Docker イメージの Trivy スキャンを CI で行うようにした (#399)。再利用ワークフロー `docker-scan.yml` を、リリース時だけでなく PR・push・タグと週次の定期実行でも回す。リリース用ワークフロー (`pypi-publish.yml`、表示名を **Release** に変更し、旧 `docker-publish.yml` を統合) は、Docker スキャンとパッケージのビルドが両方通ったときだけ PyPI と GHCR に公開する。これで v3.0.0 → v3.0.1 のように、スキャンの失敗で片方だけ公開されてバージョンを上げざるを得なくなることはなくなる。失敗時の対応を含むリリース手順は、開発ドキュメントの GitHub Actions のページに記載
+
 ## v3.0.1 - 2026-12-11
 
 **バグ修正**
