@@ -8,6 +8,9 @@ on:
     branches:
       - main
       - dev
+      # v2 maintenance branch (#400): run CI on its pushes too, so the commit
+      # to tag for a v2 release has a green run (incl. docker-scan).
+      - 2.x
     tags:
       - "v*"
   pull_request: ~
@@ -125,3 +128,12 @@ jobs:
             PYTHON_VER=${{ env.PYTHON_VER }}
     needs:
       - "pytest"
+  # #399 / #400: scan the runtime image with Trivy on every PR / push / tag,
+  # with the same reusable workflow the release gate uses, so a finding that
+  # would stop the release gate shows up here first. Not a required check:
+  # base-image findings are unrelated to most PRs.
+  docker-scan:
+    permissions:
+      contents: read
+      security-events: write
+    uses: "./.github/workflows/docker-scan.yml"
