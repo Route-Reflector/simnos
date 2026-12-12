@@ -5,6 +5,10 @@ SIMNOS の主要な変更点をここに記録します。
 
 ## Unreleased
 
+**バグ修正**
+
+- クライアントの正常な切断をエラーとして記録しないようにした (#379)。netmiko は終了処理で `exit` を送った直後に接続を閉じるため、サーバのエコーや応答の書き込みが失敗し、SSH でも Telnet でもほぼ毎回 `ERROR ... client write error` が出ていた。クライアントの切断による書き込みの失敗 (`BrokenPipeError` / `ConnectionResetError` などの `ConnectionError`、SSH では asyncssh の `ConnectionLost` も) は、読み込み側で切断に気づいた場合と同じく DEBUG で記録する。それ以外の書き込みの失敗は引き続きエラーとして記録し、コマンドの処理側が出した I/O エラーはクライアントの書き込みエラーではなくセッションのクラッシュとして記録する。SSH では接続が閉じ始めたことに気づいた時点で書き込みを止めるので、`exit` の直後に切断されても asyncio の `socket.send() raised exception.` という警告は出なくなる
+
 **ツール**
 
 - 実行用 Docker イメージの Trivy スキャンを CI で行うようにした (#399)。再利用ワークフロー `docker-scan.yml` を、リリース時だけでなく PR・push・タグと週次の定期実行でも回す。リリース用ワークフロー (`pypi-publish.yml`、表示名を **Release** に変更し、旧 `docker-publish.yml` を統合) は、先にゲート (Docker スキャン、パッケージのビルド、タグの確認 (正式版 `vX.Y.Z` のみ、パッケージのバージョンと一致)、PyPI 上の既存ファイルとの照合) を通し、次に GHCR、最後に PyPI に公開する。これで v3.0.0 → v3.0.1 のように、スキャンの失敗より先に PyPI に出てバージョンを上げざるを得なくなることはなくなる。Docker の公開はリリースをまたいで 1 つずつ走り、Docker の共通タグはそれぞれの範囲で最新の正式版のときだけ動くので、古いリリースを再実行しても戻らない。イメージの `apk upgrade` 層はキャッシュせず毎回作り直す。スキャンが失敗にするのは、修正版のある CRITICAL / HIGH の脆弱性と CRITICAL / HIGH の秘密情報だけ。失敗時の対応を含むリリース手順は、開発ドキュメントの GitHub Actions のページに記載

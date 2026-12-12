@@ -22,7 +22,8 @@ executor-agnostic (and unit-testable with fakes):
 
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+import contextlib
 import logging
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -51,6 +52,11 @@ class AsyncPushTransport(Protocol):
 
     #: Exceptions that mean "I/O failed / peer gone" for this transport.
     io_errors: tuple[type[BaseException], ...]
+
+    #: The subset of ``io_errors`` raised by a write once the connection is closed —
+    #: normally by the client, or by the server's own stop (#379). Logged at debug;
+    #: any other write failure is logged as an error.
+    disconnect_errors: tuple[type[BaseException], ...]
 
     #: RFC 854 CR NUL quirk switch (False for SSH, True for Telnet): True makes a
     #: NUL clear the pending CR-LF skip (CR NUL is a complete Telnet sequence).
@@ -389,6 +395,27 @@ class _LineEditor:
         return line
 
 
+class _HandlerError(RuntimeError):
+    """A command handler (dispatch / challenge complete / Tab completion) raised an
+    I/O error. Not a client write failure, so it bypasses the write handler (#379)."""
+
+
+@contextlib.contextmanager
+def _handler_errors(transport: AsyncPushTransport) -> Iterator[None]:
+    """Keep a command handler's I/O errors out of the write-failure handler (#379).
+
+    The main loop's ``except transport.io_errors`` is for client I/O: a closed
+    connection logs at debug. An I/O error raised by the handler itself (say a
+    plugin's ``ConnectionError``) is a server-side failure, so it is re-raised as
+    ``_HandlerError`` and reaches the server's "session crashed" handler, which logs
+    it with its traceback like any other handler exception.
+    """
+    try:
+        yield
+    except transport.io_errors as e:
+        raise _HandlerError(f"command handler failed: {e!r}") from e
+
+
 def _complete(editor: _LineEditor, shell: "PushShell", transport: AsyncPushTransport) -> None:
     """Tab completion over the current-mode command names (#303 P3-1 / P3-2).
 
@@ -401,7 +428,8 @@ def _complete(editor: _LineEditor, shell: "PushShell", transport: AsyncPushTrans
     which P3-2 widened from exact-prefix to leading-token abbreviation while still
     returning whole-line command names, so this driver is unchanged.
     """
-    candidates = shell.completion_candidates(editor.line_text)
+    with _handler_errors(transport):
+        candidates = shell.completion_candidates(editor.line_text)
     if len(candidates) == 1:
         editor.set_line(candidates[0].encode("utf-8") + b" ")
     elif len(candidates) > 1:
@@ -627,7 +655,9 @@ async def _run_challenge(
     entered, skip_lf = await _read_challenge_line(transport, read_byte, skip_lf, echo=pending.echo)
     if entered is None:
         return None, skip_lf  # EOF mid-challenge: send nothing, end the session
-    return await complete(pending, entered), skip_lf
+    with _handler_errors(transport):
+        result = await complete(pending, entered)
+    return result, skip_lf
 
 
 async def run_async_push_session(
@@ -657,8 +687,9 @@ async def run_async_push_session(
     **Write-failure policy (§3a, codex/claude 1st):** there is no per-write timeout
     here. asyncssh / telnetlib3 apply backpressure through ``drain`` flow-control,
     so a slow client never produces a write timeout to retry; a real write failure
-    surfaces as an ``io_errors`` raise and is treated as a disconnect for both echo
-    and response.
+    surfaces as an ``io_errors`` raise and ends the session, for both echo and
+    response. It logs at debug when the connection was closed
+    (``transport.disconnect_errors``, #379) and as an error otherwise.
 
     ``complete`` completes an interactive challenge (#338): when a dispatched
     line returns ``result.challenge``, the driver runs ``_run_challenge`` (prompt +
@@ -691,8 +722,8 @@ async def run_async_push_session(
     # never lost nor double-processed (the for-range loop this replaced could not
     # share its un-consumed chunk tail with `_emit_paged`). A recv-side disconnect
     # is caught here and surfaced as a clean read-closed (None); a write-side
-    # io_errors still raises out of the per-byte `try` below ("client write
-    # error") — the two-layer recv/write split the old two handlers kept.
+    # io_errors still raises out of the per-byte `try` below (its write-side
+    # handler) — the two-layer recv/write split the old two handlers kept.
     buf = b""
     buf_pos = 0
 
@@ -747,7 +778,8 @@ async def run_async_push_session(
                 # errors="replace" keeps malformed UTF-8 from crashing the
                 # session (gemini#2).
                 line = editor.take_line().decode("utf-8", errors="replace")
-                result = await dispatch(line)
+                with _handler_errors(transport):
+                    result = await dispatch(line)
                 # Interactive challenge (#338 / §4): a `challenge:` command holds
                 # its transition and returns a `PendingChallenge`. Run the sub-prompt
                 # (prompt + answer read from the SAME `read_byte`) then render
@@ -806,7 +838,15 @@ async def run_async_push_session(
                 if editor.insert(byte):
                     await transport.drain()
         except transport.io_errors as e:
-            log.error("async_session [%s] client write error: %s", transport.name, e)
+            # A client that closes right after its last line (netmiko's cleanup
+            # sends `exit` then disconnects) makes the echo / response write fail.
+            # That is a normal disconnect, not a server fault, so it logs at debug
+            # like the read side (#379). Any other I/O failure stays an error.
+            # Handler errors never get here (`_handler_errors`).
+            if isinstance(e, transport.disconnect_errors):
+                log.debug("async_session [%s] connection closed during write: %s", transport.name, e)
+            else:
+                log.error("async_session [%s] client write error: %s", transport.name, e)
             return
 
 

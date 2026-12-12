@@ -5,6 +5,10 @@ For full details, see the [GitHub Releases](https://github.com/Route-Reflector/s
 
 ## Unreleased
 
+**Bug Fixes**
+
+- Stop logging a normal client disconnect as an error (#379). When netmiko closes the connection right after sending `exit` (its cleanup does this), the server's echo / response write failed, and nearly every SSH and Telnet session ended with `ERROR ... client write error`. A write that fails because the client has disconnected (`ConnectionError`, such as `BrokenPipeError` / `ConnectionResetError`, and on SSH also asyncssh's `ConnectionLost`) is now logged at DEBUG, like a disconnect seen on the read side. Other write failures are still logged as errors, and an I/O error raised by a command handler is now logged as a session crash rather than as a client write error. On SSH the server also stops writing once it sees the connection closing, so a client hanging up right after `exit` no longer triggers asyncio's `socket.send() raised exception.` warning
+
 **Tooling**
 
 - Scan the runtime Docker image with Trivy in CI (#399). A reusable `docker-scan.yml` now runs on every pull request, push and tag and on the weekly schedule, not only at release time. The release workflow (`pypi-publish.yml`, now named **Release**, which also absorbs the former `docker-publish.yml`) runs its gates first — the Docker scan, the package build, a tag check (final `vX.Y.Z` releases only, matching the package version) and a check against files already on PyPI — then pushes to GHCR, and uploads to PyPI last. A failed scan therefore no longer reaches PyPI first and forces a version bump as it did for v3.0.0 → v3.0.1. Docker publishes run one at a time across releases, and the shared Docker tags move only for the newest final release in their scope, so re-running an older release does not move them back. The image's `apk upgrade` layer is rebuilt instead of reused from the cache. The scan fails only on CRITICAL / HIGH vulnerabilities that have a fixed version and on CRITICAL / HIGH secrets. The release procedure, including how to recover from a failed release, is documented in the GitHub Actions development page

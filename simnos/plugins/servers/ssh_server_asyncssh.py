@@ -26,7 +26,7 @@ import asyncio
 import logging
 import os
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import asyncssh
 
@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from simnos.core.simnos import SimNOS
 
 log = logging.getLogger(__name__)
+
+_MISSING = object()  # sentinel for an asyncssh attribute that may not exist
 
 
 class AsyncSSHProcessTransport:
@@ -56,6 +58,10 @@ class AsyncSSHProcessTransport:
     # protocol member type (`tuple[type[BaseException], ...]`); without it the
     # inferred narrow tuple type fails ty's protocol-conformance check (ty 0.0.55).
     io_errors: tuple[type[BaseException], ...] = (OSError, EOFError, ConnectionError, asyncssh.Error)
+    # A write after the client closed raises BrokenPipeError (ConnectionError);
+    # a drain waiting on flow control raises asyncssh.ConnectionLost once the
+    # connection is gone (#379). Other asyncssh errors (protocol / MAC) stay errors.
+    disconnect_errors: tuple[type[BaseException], ...] = (ConnectionError, asyncssh.ConnectionLost)
     nul_resets_skip_lf = False  # SSH has no CR NUL convention (RFC 854 is Telnet-only)
     name = "ssh"
 
@@ -70,7 +76,43 @@ class AsyncSSHProcessTransport:
                 continue  # PTY control event, not a disconnect — keep reading
 
     def send(self, data: bytes) -> None:
+        if self._tcp_closing():
+            raise BrokenPipeError("SSH connection is closing")
         self._process.stdout.write(data)
+
+    def _tcp_closing(self) -> bool:
+        """True once the TCP transport under the SSH connection is closing (#379).
+
+        When the client has closed, the first write that fails closes asyncio's
+        transport at once, but asyncssh only learns of it in `connection_lost`,
+        which runs later on the loop. The driver echoes a recv chunk byte by byte
+        without yielding (asyncssh's `drain` returns at once while its buffer has
+        room), so until then each write still reaches the dead transport, which
+        drops it and logs "socket.send() raised exception." from the fifth on.
+        Checking here stops the session at the next `send` instead.
+
+        Writes this check cannot see can still add up to the warning: one `send`
+        that asyncssh splits into several SSH packets (a large response cut off
+        midway), and asyncssh's own writes when the session closes. The `exit`
+        hang-up of #379 stays below it.
+
+        asyncssh has no public accessor for the transport, so this reads private
+        attributes: the channel's `_conn` (None once the channel is cleaned up) and
+        the connection's `_transport` (None once asyncssh has detached it). If a
+        future asyncssh drops either attribute, the check is skipped and only the
+        warning can come back. Yielding to the loop in `drain` instead would avoid
+        the private attributes but costs a loop pass per echoed byte (measured: SSH
+        sessions 1.5x-2.3x slower), so it is not used.
+        """
+        conn = getattr(self._process.channel, "_conn", _MISSING)
+        if conn is _MISSING:
+            return False
+        if conn is None:
+            return True
+        tcp = getattr(conn, "_transport", _MISSING)
+        if tcp is _MISSING:
+            return False
+        return tcp is None or cast("asyncio.BaseTransport", tcp).is_closing()
 
     async def drain(self) -> None:
         await self._process.stdout.drain()

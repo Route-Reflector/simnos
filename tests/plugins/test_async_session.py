@@ -10,6 +10,7 @@ malformed UTF-8 / login skip_lf).
 
 import asyncio
 
+import asyncssh
 import pytest
 
 from simnos.core.resolved_command import ResolvedChallenge, ResolvedOutput, Transition
@@ -18,11 +19,14 @@ from simnos.plugins.servers.async_session import (
     _LINE_MAX,
     _consume_escape,
     _consume_terminator,
+    _HandlerError,
     _read_challenge_line,
     _resolve_rows,
     async_interactive_login,
     run_async_push_session,
 )
+from simnos.plugins.servers.ssh_server_asyncssh import AsyncSSHProcessTransport
+from simnos.plugins.servers.telnet_server import TelnetPushTransport
 from simnos.plugins.shell.cmd_shell import DispatchResult, PendingChallenge
 
 
@@ -61,6 +65,7 @@ class _FakeTransport:
     """
 
     io_errors: tuple[type[BaseException], ...] = (OSError,)  # match invariant AsyncPushTransport.io_errors (ty 0.0.55)
+    disconnect_errors: tuple[type[BaseException], ...] = (ConnectionError,)
     nul_resets_skip_lf = False
     name = "ssh"
 
@@ -312,6 +317,106 @@ def test_write_failure_ends_session():
     # Intro write succeeds, the response write raises -> driver returns (no crash).
     out = _drive(transport, _FakeShell())
     assert out.startswith(b"Custom SSH Shell\r\ndevice>show vlan")
+
+
+# ---------------------------------------------------------------- write-failure logging (#379)
+class _RaisingTransport(_FakeTransport):
+    """Raises *exc* on the response write (``where="send"``) or on the drain right
+    after it (``where="drain"``); the echo writes before it succeed."""
+
+    def __init__(self, chunks: list[bytes], exc: BaseException, where: str) -> None:
+        super().__init__(chunks)
+        self._exc = exc
+        self._where = where
+
+    def send(self, data: bytes) -> None:
+        if self._where == "send" and b"out:" in data:
+            raise self._exc
+        super().send(data)
+
+    async def drain(self) -> None:
+        await super().drain()
+        if self._where == "drain" and b"out:" in self.out:
+            raise self._exc
+
+
+class _SshLikeTransport(_RaisingTransport):
+    """Uses the SSH transport's real error tuples, so asyncssh's ConnectionLost
+    (an asyncssh.Error, not a ConnectionError) is classified as in production."""
+
+    io_errors = AsyncSSHProcessTransport.io_errors
+    disconnect_errors = AsyncSSHProcessTransport.disconnect_errors
+
+
+class _TelnetLikeTransport(_RaisingTransport):
+    """Uses the Telnet transport's real error tuples."""
+
+    io_errors = TelnetPushTransport.io_errors
+    disconnect_errors = TelnetPushTransport.disconnect_errors
+
+
+@pytest.mark.parametrize(
+    ("transport_cls", "exc", "where", "level"),
+    [
+        # A closed connection: a normal disconnect, logged like the read side (#379).
+        (_SshLikeTransport, BrokenPipeError("Channel not open for sending"), "send", "DEBUG"),
+        (_SshLikeTransport, asyncssh.ConnectionLost("Connection lost"), "drain", "DEBUG"),
+        (_TelnetLikeTransport, BrokenPipeError("Broken pipe"), "drain", "DEBUG"),
+        (_TelnetLikeTransport, ConnectionResetError("reset by peer"), "send", "DEBUG"),
+        # Any other I/O failure is still a server-side error worth surfacing.
+        (_SshLikeTransport, asyncssh.ProtocolError("bad packet"), "drain", "ERROR"),
+        (_TelnetLikeTransport, OSError("disk on fire"), "send", "ERROR"),
+    ],
+)
+def test_write_failure_log_level(caplog, transport_cls, exc, where, level):
+    """A write on a closed connection logs at debug; other write failures stay errors (#379)."""
+    caplog.set_level("DEBUG", logger="simnos.plugins.servers.async_session")
+    _drive(transport_cls([b"show vlan\r"], exc, where), _FakeShell())
+    records = [r for r in caplog.records if r.name == "simnos.plugins.servers.async_session"]
+    assert [r.levelname for r in records] == [level]
+    assert str(exc) in records[0].getMessage()
+
+
+def _assert_handler_error(caplog, run) -> None:
+    """*run* raises a handler ConnectionRefusedError: it leaves the driver as a
+    `_HandlerError` (the server logs it as a session crash with its traceback),
+    not as a debug "connection closed during write" (#379)."""
+    caplog.set_level("DEBUG", logger="simnos.plugins.servers.async_session")
+    with pytest.raises(_HandlerError) as excinfo:
+        run()
+    assert isinstance(excinfo.value.__cause__, ConnectionRefusedError)
+    assert not [r for r in caplog.records if r.name == "simnos.plugins.servers.async_session"]
+
+
+def test_dispatch_io_error_is_a_handler_error(caplog):
+    """A dispatch handler's I/O error is a handler error, not a closed connection."""
+
+    async def _dispatch(line: str) -> DispatchResult:
+        raise ConnectionRefusedError("backend down")
+
+    _assert_handler_error(
+        caplog,
+        lambda: asyncio.run(run_async_push_session(_FakeTransport([b"show vlan\r"]), _FakeShell(), _dispatch)),
+    )
+
+
+def test_tab_completion_io_error_is_a_handler_error(caplog):
+    """Tab completion (`shell.completion_candidates`) goes through the same guard."""
+
+    class _BrokenCompletionShell(_FakeShell):
+        def completion_candidates(self, prefix: str) -> list[str]:
+            raise ConnectionRefusedError("backend down")
+
+    shell = _BrokenCompletionShell()
+
+    async def _dispatch(line: str) -> DispatchResult:
+        return shell.dispatch(line)
+
+    transport = _FakeTransport([b"sh\t"])
+    _assert_handler_error(
+        caplog,
+        lambda: asyncio.run(run_async_push_session(transport, shell, _dispatch, editing=True)),
+    )
 
 
 # ---------------------------------------------------------------- line buffer bound + echo backpressure (#347)
@@ -983,3 +1088,21 @@ def test_challenge_no_complete_callable_closes():
     asyncio.run(run_async_push_session(transport, _ChallengeShell(), _dispatch))  # complete=None
     out = bytes(transport.out)
     assert out == b"Custom SSH Shell\r\ndevice>enable"  # fired, no complete -> returned before the prompt
+
+
+def test_challenge_complete_io_error_is_a_handler_error(caplog):
+    """A challenge `complete` handler's I/O error is a handler error (#379). Driven
+    through `_run_challenge`, so it pins the wiring, not just the guard."""
+    shell = _ChallengeShell()
+
+    async def _dispatch(line: str) -> DispatchResult:
+        return shell.dispatch(line)
+
+    async def _complete(pending: PendingChallenge, entered: str) -> DispatchResult:
+        raise ConnectionRefusedError("backend down")
+
+    transport = _FakeTransport([b"enable\r", _SEKRET + b"\r"])
+    _assert_handler_error(
+        caplog,
+        lambda: asyncio.run(run_async_push_session(transport, shell, _dispatch, complete=_complete)),
+    )

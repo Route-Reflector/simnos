@@ -21,6 +21,7 @@ import os
 import socket
 import threading
 import time
+from typing import cast
 
 import asyncssh
 import paramiko
@@ -30,6 +31,7 @@ from simnos import SimNOS
 from simnos.core.pydantic_models import EPHEMERAL_PORT
 from simnos.core.shared_loop import LoopState, SharedLoop
 from simnos.plugins.servers.async_server_base import AsyncServerBase
+from simnos.plugins.servers.ssh_server_asyncssh import AsyncSSHProcessTransport
 from simnos.plugins.shell.cmd_shell import CMDShell
 from tests.plugins.telnet_test_helpers import telnet_login_run
 from tests.utils import TEST_PASSWORD, TEST_USERNAME
@@ -449,3 +451,133 @@ def test_mixed_ssh_async_and_telnet():
     while threading.active_count() > baseline and time.monotonic() < deadline:
         time.sleep(0.05)
     assert threading.active_count() <= baseline
+
+
+class _FakeTcp:
+    def __init__(self, closing: bool) -> None:
+        self._closing = closing
+
+    def is_closing(self) -> bool:
+        return self._closing
+
+
+_NO_ATTR = object()
+
+
+def _ssh_transport(conn: object) -> tuple[AsyncSSHProcessTransport, bytearray]:
+    """An AsyncSSHProcessTransport over a fake process whose channel holds *conn*
+    as its `_conn` (`_NO_ATTR` = the attribute does not exist)."""
+    written = bytearray()
+
+    class _Channel:
+        pass
+
+    channel = _Channel()
+    if conn is not _NO_ATTR:
+        channel._conn = conn  # ty: ignore[unresolved-attribute]
+
+    class _Stdout:
+        def write(self, data: bytes) -> None:
+            written.extend(data)
+
+    class _Process:
+        stdout = _Stdout()
+
+    _Process.channel = channel  # ty: ignore[unresolved-attribute]
+    return AsyncSSHProcessTransport(cast("asyncssh.SSHServerProcess", _Process())), written
+
+
+def _conn_with(tcp: object) -> object:
+    """A fake SSH connection holding *tcp* as its `_transport` (`_NO_ATTR` = none)."""
+
+    class _Conn:
+        pass
+
+    conn = _Conn()
+    if tcp is not _NO_ATTR:
+        conn._transport = tcp  # ty: ignore[unresolved-attribute]
+    return conn
+
+
+@pytest.mark.parametrize(
+    ("conn", "sent"),
+    [
+        (_conn_with(_FakeTcp(closing=False)), True),  # live connection: written
+        (_conn_with(_FakeTcp(closing=True)), False),  # client gone, asyncssh not yet told
+        (_conn_with(None), False),  # asyncssh has already detached the transport
+        (None, False),  # the channel is already cleaned up
+        (_conn_with(_NO_ATTR), True),  # a future asyncssh without these attributes:
+        (_NO_ATTR, True),  # the check is skipped
+    ],
+)
+def test_ssh_send_stops_once_the_tcp_transport_closes(conn, sent):
+    """`send` refuses to write once the TCP transport under the SSH connection is
+    closing, so a hung-up client gets no further writes (#379)."""
+    transport, written = _ssh_transport(conn)
+    if sent:
+        transport.send(b"x")
+        assert written == b"x"
+    else:
+        with pytest.raises(BrokenPipeError):
+            transport.send(b"x")
+        assert written == b""
+
+
+def _read_until_prompt(channel: paramiko.Channel, prompt: bytes) -> bytes:
+    """Read until *prompt* ends the buffer; fail at once on EOF or after 10 s."""
+    buf = b""
+    deadline = time.monotonic() + 10
+    while not buf.endswith(prompt):
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"no prompt; got {buf[-80:]!r}"
+        channel.settimeout(remaining)
+        chunk = channel.recv(65536)
+        assert chunk, f"server closed early; got {buf[-80:]!r}"
+        buf += chunk
+    return buf
+
+
+def _netmiko_like_session(port: int) -> None:
+    """Run a command and leave like netmiko's cleanup: send `exit`, then close the
+    connection at once without reading the reply."""
+    sock = socket.create_connection((_HOST, port), timeout=10)
+    transport = paramiko.Transport(sock)
+    try:
+        transport.start_client(timeout=10)
+        transport.auth_password(TEST_USERNAME, TEST_PASSWORD)
+        channel = transport.open_session(timeout=10)
+        channel.get_pty()
+        channel.invoke_shell()
+        _read_until_prompt(channel, b"h0>")
+        channel.sendall(b"terminal length 0\r")
+        _read_until_prompt(channel, b"h0>")
+        channel.sendall(b"show interfaces\r")  # ~22 KB of output, read in full
+        output = _read_until_prompt(channel, b"h0>")
+        assert b"TenGigabitEthernet1/1/2 is up" in output, output[:200]
+        channel.sendall(b"exit\r")
+    finally:
+        transport.close()
+
+
+def test_client_hang_up_after_exit_logs_no_error(caplog):
+    """A client closing right after `exit` is a normal disconnect: no ERROR from
+    the servers and no asyncio write warning (#379)."""
+    caplog.set_level("WARNING")
+    with _running(_multi_host_inventory(1)) as net:
+        port = _host_ports(net, 1)[0]
+        server = net.hosts["h0"].server
+        for _ in range(10):
+            _netmiko_like_session(port)
+            # Wait for the server to finish the session (not a fixed sleep), so
+            # the check covers the hang-up path rather than `stop()` closing it.
+            deadline = time.monotonic() + 10
+            while server._sessions and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert not server._sessions
+    noisy = [
+        r
+        for r in caplog.records
+        if (r.name.startswith("simnos.plugins.servers") and r.levelname == "ERROR")
+        or (r.name == "asyncio" and "socket.send() raised exception" in r.getMessage())
+    ]
+    assert noisy == []

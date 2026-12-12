@@ -76,6 +76,10 @@ class TelnetPushTransport:
     # it on an abrupt peer close (not an OSError subclass). Explicit annotation
     # matches the invariant `AsyncPushTransport.io_errors` protocol type (ty 0.0.55).
     io_errors: tuple[type[BaseException], ...] = (OSError, EOFError)
+    # A write / drain after the client closed raises BrokenPipeError or
+    # ConnectionResetError (#379). telnetlib3 already stops writing to a closing
+    # transport, so unlike SSH no extra check is needed.
+    disconnect_errors: tuple[type[BaseException], ...] = (ConnectionError,)
     nul_resets_skip_lf = True  # RFC 854: CR NUL is a complete sequence
     name = "telnet"
 
